@@ -5641,6 +5641,32 @@ async def dashboard_status_job(_: ContextTypes.DEFAULT_TYPE) -> None:
         logger.warning("Failed to update dashboard JSON: %s", e)
 
 
+async def trader_index_job(_: ContextTypes.DEFAULT_TYPE) -> None:
+    from core import trader_board
+
+    def page(start, end, offset):
+        return get_json(f"{MVX_API}/transfers", params={
+            "token": WOODY, "after": start - 1, "before": end, "order": "asc",
+            "from": offset, "size": trader_board.PAGE, "fields": "timestamp,originalTxHash,txHash",
+        })
+
+    venues = set(WATCHED_POOLS) | {ROUTER_ADDRESS}
+    await asyncio.to_thread(trader_board.sync, data_path("data/traders.sqlite3"), int(time.time()),
+                            page, get_tx_details, lambda tx: trader_board.trader_delta(tx, WOODY, venues, is_real_wallet))
+
+
+async def traders_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from core import trader_board
+
+    args = [arg.lower() for arg in (context.args or ["month"])]
+    if args not in (["month"], ["14d"], ["month", "previous"], ["14d", "previous"]):
+        await update.effective_message.reply_text("Usage: /traders month|14d [previous]")
+        return
+    message = await asyncio.to_thread(trader_board.report, data_path("data/traders.sqlite3"),
+                                      int(time.time()), args[0], len(args) == 2)
+    await update.effective_message.reply_text(message)
+
+
 async def lp_snapshot_job(_: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         result = await asyncio.to_thread(save_global_usd_snapshot)
@@ -5718,6 +5744,7 @@ def main() -> None:
     app.add_handler(CommandHandler("snapshot", snapshot_command))
     app.add_handler(CommandHandler("pools", pools_command))
     app.add_handler(CommandHandler("lp_holders", lp_holders_command))
+    app.add_handler(CommandHandler("traders", traders_command))
     app.add_handler(CommandHandler("lp_leaderboard", lp_leaderboard_command))
     app.add_handler(CommandHandler("lp_snapshots", lp_snapshots_command))
     app.add_handler(CommandHandler("lp_snapshot", lp_snapshot_command))
@@ -5750,6 +5777,7 @@ def main() -> None:
     if app.job_queue is None:
         raise RuntimeError("JobQueue missing. Install python-telegram-bot[job-queue].")
 
+    app.job_queue.run_repeating(trader_index_job, interval=60, first=40, name="woody_trader_index")
     register_morning_market_brief(app.job_queue)
     app.job_queue.run_repeating(check_holders, interval=CHECK_HOLDERS_INTERVAL, first=20)
     app.job_queue.run_repeating(process_pending_roots, interval=3, first=5)
