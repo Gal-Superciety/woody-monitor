@@ -1,4 +1,5 @@
 """Persistent WOODY competition index. All amounts are integer token base units."""
+import logging
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
@@ -8,6 +9,8 @@ from zoneinfo import ZoneInfo
 BERLIN = ZoneInfo("Europe/Berlin")
 ANCHOR = date(2026, 11, 30)
 PAGE = 100
+logger = logging.getLogger(__name__)
+_last_logged_hour = None
 
 
 def bounds(now, mode, previous=False):
@@ -85,6 +88,15 @@ def sync(path, now, fetch_page, fetch_tx, delta):
         with db:
             db.executemany("INSERT OR IGNORE INTO trades VALUES (?,?,?,?)", trades)
             db.execute("UPDATE coverage SET until=max(until, ?) WHERE id=1", (end,))
+
+    # Emit the persisted standings once on startup and once per hour for operator checks.
+    global _last_logged_hour
+    hour = now // 3600
+    if hour != _last_logged_hour:
+        standings = report(path, now, "14d", False)
+        logger.info("WOODY trader standings | indexed_until=%s | %s", end,
+                    " | ".join(standings.splitlines()))
+        _last_logged_hour = hour
 
 
 def report(path, now, mode, previous):
