@@ -12,6 +12,7 @@ import calendar
 import csv
 import math
 import base64
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, time as datetime_time
 from zoneinfo import ZoneInfo
@@ -101,6 +102,11 @@ PUBLIC_POOL_RESERVES_CACHE_TTL_SECONDS = max(
     30, int(os.getenv("PUBLIC_POOL_RESERVES_CACHE_TTL_SECONDS", "60"))
 )
 PUBLIC_POOL_RESERVES_CACHE_REFRESHING = False
+# Dashboard signals should reuse the same pool observations per build, even if
+# a slow build outlives the per-pool cache. Telegram and LP jobs remain separate.
+DASHBOARD_BUILD_CACHE: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "dashboard_build_cache", default=None,
+)
 LAST_ALERT_SENT_AT = 0
 LAST_TX_PROCESSED = ""
 LAST_ROOT_PROCESSED_AT = 0
@@ -1809,6 +1815,14 @@ def build_public_liquidity(woody_price: float, pools: List[Dict[str, Any]]) -> D
 
 
 def build_dashboard_status_payload() -> Dict[str, Any]:
+    token = DASHBOARD_BUILD_CACHE.set({})
+    try:
+        return _build_dashboard_status_payload()
+    finally:
+        DASHBOARD_BUILD_CACHE.reset(token)
+
+
+def _build_dashboard_status_payload() -> Dict[str, Any]:
     rec = build_ai_recommendation()
     token_stats = get_token_market_stats()
     trim_old_volume_entries(24)
@@ -2429,11 +2443,17 @@ def get_configured_pool_snapshot(
 
 def get_active_lp_pool_snapshots() -> List[Dict[str, Any]]:
     """Read every active configured LP pair, not just unique smart contracts."""
-    return [
+    build_cache = DASHBOARD_BUILD_CACHE.get()
+    if build_cache is not None and "active_lp" in build_cache:
+        return build_cache["active_lp"]
+    snapshots = [
         get_configured_pool_snapshot(pool)
         for pool in LP_POOLS
         if str(pool.get("status") or "") == "active"
     ]
+    if build_cache is not None:
+        build_cache["active_lp"] = snapshots
+    return snapshots
 
 
 def _extract_vm_return_data(payload: Any) -> List[str]:
@@ -5624,10 +5644,12 @@ async def greeting_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def dashboard_status_job(_: ContextTypes.DEFAULT_TYPE) -> None:
+    started = time.monotonic()
     try:
         await asyncio.to_thread(write_dashboard_status_json)
+        logger.info("Public dashboard refresh completed in %.2fs", time.monotonic() - started)
     except Exception as e:
-        logger.warning("Failed to update dashboard JSON: %s", e)
+        logger.warning("Failed to update dashboard JSON after %.2fs: %s", time.monotonic() - started, e)
 
 
 async def trader_index_job(_: ContextTypes.DEFAULT_TYPE) -> None:

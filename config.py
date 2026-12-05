@@ -246,10 +246,10 @@ TOP_VOLUME_FILE = os.getenv("TOP_VOLUME_FILE", "data/top_volume.json").strip()
 VOLUME_HISTORY_FILE = os.getenv("VOLUME_HISTORY_FILE", "data/volume_history.json").strip()
 ROOT_CACHE_FILE = os.getenv("ROOT_CACHE_FILE", "data/root_cache.json").strip()
 PUBLIC_STATUS_FILE = os.getenv("PUBLIC_STATUS_FILE", "public/woody-monitor-status.json").strip()
-# The production website rejects snapshots older than 120 seconds. Leave at
-# least 60 seconds of headroom for refresh latency and skipped scheduler ticks.
+# The website expires snapshots after 120 seconds. Production builds can take
+# over 100 seconds, so lengthening the tick increases the post-build idle gap.
 PUBLIC_STATUS_MAX_AGE_SECONDS = 120
-PUBLIC_STATUS_INTERVAL = min(60, _env_int("PUBLIC_STATUS_INTERVAL", 45, min_value=5))
+PUBLIC_STATUS_INTERVAL = min(30, _env_int("PUBLIC_STATUS_INTERVAL", 30, min_value=5))
 PUBLIC_STATUS_HOST = os.getenv("PUBLIC_STATUS_HOST", "0.0.0.0").strip()
 PUBLIC_STATUS_PORT = _env_int("PUBLIC_STATUS_PORT", int(os.getenv("PORT") or "8080"), min_value=1, max_value=65535)
 TX_DETAILS_CACHE_TTL_SECONDS = _env_int("TX_DETAILS_CACHE_TTL_SECONDS", 45, min_value=1)
