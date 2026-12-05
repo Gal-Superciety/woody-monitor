@@ -51,3 +51,55 @@ class TraderBoardTest(unittest.TestCase):
             self.assertIn("1. 7 WOODY · 2 swaps\nalice", output)
             self.assertIn("2. 5 WOODY · 1 swaps\nbob", output)
             self.assertIn("Provisional", output)
+
+    def test_private_review_flags_reversals_without_changing_ranks(self):
+        now = int(datetime(2026, 12, 3, tzinfo=board.BERLIN).timestamp())
+        start, _ = board.bounds(now, "14d")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "index"
+            with board.database(path) as db:
+                db.execute("INSERT INTO coverage VALUES (1, ?, ?)", (start, now))
+                amounts = [100, -90, 100, -91, 100, -95, 10, -8]
+                trades = [(str(i), start + i * 30, "alice", str(a * 10**18))
+                          for i, a in enumerate(amounts)]
+                trades += [("bob-a", start + 1, "bob", str(150 * 10**18)),
+                           ("bob-b", start + 302, "bob", str(-150 * 10**18))]
+                db.executemany("INSERT INTO trades VALUES (?,?,?,?)", trades)
+            public = board.report(path, now, "14d", False)
+            review = board.report(path, now, "14d", False, review=True)
+            self.assertNotIn("Manual review", public)
+            self.assertEqual(review.count("Manual review"), 1)
+            self.assertIn("alice\nManual review: 3 rapid opposite-direction pairs.", review)
+            for rank in [line for line in public.splitlines() if line[:2] in ("1.", "2.")]:
+                self.assertIn(rank, review)
+
+    def test_review_command_is_restricted_to_private_admin_chat(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from core import multiversx as m
+
+        reply = AsyncMock()
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(type="group"),
+            effective_user=SimpleNamespace(id=42),
+            effective_message=SimpleNamespace(reply_text=reply),
+        )
+        context = SimpleNamespace(args=["14d", "previous", "review"])
+        with patch.object(m, "ADMIN_TELEGRAM_ID", "42"), patch.object(
+            board, "report", return_value="private review standings",
+        ) as report:
+            asyncio.run(m.traders_command(update, context))
+            report.assert_not_called()
+            self.assertIn("admin in private chat", reply.call_args.args[0])
+
+            update.effective_chat.type = "private"
+            update.effective_user.id = 41
+            asyncio.run(m.traders_command(update, context))
+            report.assert_not_called()
+
+            update.effective_user.id = 42
+            asyncio.run(m.traders_command(update, context))
+            self.assertEqual(report.call_args.args[-2:], ("14d", True))
+            self.assertEqual(report.call_args.kwargs, {"review": True})
+            self.assertEqual(reply.call_args.args[0], "private review standings")

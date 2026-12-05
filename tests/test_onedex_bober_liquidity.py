@@ -98,7 +98,10 @@ def test_one_dex_bober_indexer_quote_is_blocked_from_onchain_only_calculations()
         "status": "excluded",
         "monitor_liquidity": True,
     }
-    with patch.object(m, "get_onedex_woody_bober_public_quote") as quote:
+    with patch.object(m, "POOL_SNAPSHOT_CACHE", {}), patch.object(
+        m, "get_onedex_woody_bober_pool_snapshot",
+        return_value={"ok": False, "reason": "OneDex pair view unavailable"},
+    ), patch.object(m, "get_onedex_woody_bober_public_quote") as quote:
         result = m.get_configured_pool_snapshot(pool, allow_indexer_fallback=False)
 
     assert result["ok"] is False
@@ -123,3 +126,54 @@ def test_liquidity_report_marks_bober_as_indexer_estimate():
 
     assert "OneDex · WOODY/BOBER" in report
     assert "indexer estimate" in report
+
+
+
+def test_onedex_bober_exact_view_checks_pair_assets_and_lp_id():
+    responses = {
+        "getPairFirstTokenId": m.BOBER.encode(),
+        "getPairSecondTokenId": m.WOODY.encode(),
+        "getPairFirstTokenReserve": (800 * 10**18).to_bytes(9, "big"),
+        "getPairSecondTokenReserve": (100 * 10**18).to_bytes(9, "big"),
+        "getPairLpTokenId": b"WOODYBOBER-1a1703",
+    }
+
+    def view(function, args):
+        assert args == ["03b8"]
+        return responses[function]
+
+    with patch.object(m, "ONEDEX_WOODY_BOBER_PAIR_ID", 952), patch.object(
+        m, "_vm_query_scalar", side_effect=view,
+    ), patch.object(m, "get_token_metadata", return_value={"decimals": 18}):
+        result = m.get_onedex_woody_bober_pool_snapshot()
+        assert result["ok"] is True
+        assert result["pair_id"] == 952
+        assert result["woody_amount"] == 100
+        assert result["pair_amount"] == 800
+        responses["getPairLpTokenId"] = b"NOTTHELP-aaaaaa"
+        assert not m.get_onedex_woody_bober_pool_snapshot()["ok"]
+        responses["getPairLpTokenId"] = b"WOODYBOBER-1a1703"
+        responses["getPairSecondTokenId"] = m.ONE.encode()
+        assert not m.get_onedex_woody_bober_pool_snapshot()["ok"]
+
+
+def test_bober_fallback_cache_is_never_used_for_onchain_only_reads():
+    pool = next(p for p in m.LP_POOLS if p["lp_token"] == "WOODYBOBER-1a1703")
+    exact = {"ok": True, "woody_amount": 400, "pair_amount": 800,
+             "pair_token": m.BOBER, "pair_symbol": "BOBER",
+             "reserve_source": "OneDex viewPair storage endpoints"}
+    indexed = {**exact, "reserve_source": "DexScreener public indexer (indicative)"}
+    with patch.object(m, "POOL_SNAPSHOT_CACHE", {}), patch.object(
+        m, "get_onedex_woody_bober_pool_snapshot",
+        side_effect=[{"ok": False}, exact],
+    ) as exact_reader, patch.object(
+        m, "get_onedex_woody_bober_public_quote", return_value=indexed,
+    ) as quote, patch.object(m, "get_best_price", return_value={"price_usd": 0.001}):
+        display = m.get_configured_pool_snapshot(pool)
+        strict = m.get_configured_pool_snapshot(pool, allow_indexer_fallback=False)
+        assert display["reserve_source"] == indexed["reserve_source"]
+        assert strict["reserve_source"] == exact["reserve_source"]
+        assert strict["pool_value_usd"] == 0.8
+        assert m.get_configured_pool_snapshot(pool) == strict
+        assert exact_reader.call_count == 2
+        quote.assert_called_once_with()

@@ -134,6 +134,8 @@ ONEDEX_POOL_ADDRESS = os.getenv(
 ONEDEX_WOODY_PAIR_ID = _env_int("ONEDEX_WOODY_PAIR_ID", 559, min_value=1)
 # Pair 1019 is confirmed by the on-chain AddLiquidityEvent for WOODY/ONE (WOODYONE-826f23).
 ONEDEX_WOODY_ONE_PAIR_ID = _env_int("ONEDEX_WOODY_ONE_PAIR_ID", 1019, min_value=0)
+# Pair 952 is verified through OneDex read-only views (WOODYBOBER-1a1703).
+ONEDEX_WOODY_BOBER_PAIR_ID = _env_int("ONEDEX_WOODY_BOBER_PAIR_ID", 952, min_value=0)
 WOODY_USDC_POOL_ADDRESS = os.getenv(
     "WOODY_USDC_POOL_ADDRESS",
     "erd1qqqqqqqqqqqqqpgqjhy8hut0d9rzwqlz37e5nsmlj2rch6vd2jpss7a69j",
@@ -226,7 +228,7 @@ GLOBAL_LP_DUST_EGLD = _env_float("GLOBAL_LP_DUST_EGLD", 0.000001, min_value=0)
 
 LP_POOLS: List[Dict[str, Any]] = [
     {"dex": "OneDex", "name": "WOODY/WEGLD", "pair_address": ONEDEX_POOL_ADDRESS, "lp_token": "WOODYWEGLD-9832b2", "quote_token": WEGLD, "status": "active"},
-    {"dex": "OneDex", "name": "WOODY/BOBER", "pair_address": ONEDEX_POOL_ADDRESS, "lp_token": "WOODYBOBER-1a1703", "quote_token": BOBER, "status": "active", "reason": "restored pool; included in LP monitoring and rewards using indicative reserve valuation"},
+    {"dex": "OneDex", "name": "WOODY/BOBER", "pair_address": ONEDEX_POOL_ADDRESS, "pair_id": ONEDEX_WOODY_BOBER_PAIR_ID, "lp_token": "WOODYBOBER-1a1703", "quote_token": BOBER, "status": "active"},
     {"dex": "OneDex", "name": "WOODY/ONE", "pair_address": ONEDEX_POOL_ADDRESS, "pair_id": ONEDEX_WOODY_ONE_PAIR_ID, "lp_token": "WOODYONE-826f23", "quote_token": ONE, "status": "active", "reason": "LP ownership readable; pool reserves and USD valuation require verified OneDex pair ID" if ONEDEX_WOODY_ONE_PAIR_ID <= 0 else ""},
     {"dex": "xExchange", "name": "WOODY/USDC", "pair_address": WOODY_USDC_POOL_ADDRESS, "lp_token": "WOODYUSDC-56b519", "quote_token": USDC, "status": "active"},
     {"dex": "xExchange", "name": "WOODY/EGLD", "pair_address": XEXCHANGE_POOL_ADDRESS, "lp_token": "WOODYWEGLD-5c3558", "quote_token": WEGLD, "status": "active"},
@@ -244,7 +246,10 @@ TOP_VOLUME_FILE = os.getenv("TOP_VOLUME_FILE", "data/top_volume.json").strip()
 VOLUME_HISTORY_FILE = os.getenv("VOLUME_HISTORY_FILE", "data/volume_history.json").strip()
 ROOT_CACHE_FILE = os.getenv("ROOT_CACHE_FILE", "data/root_cache.json").strip()
 PUBLIC_STATUS_FILE = os.getenv("PUBLIC_STATUS_FILE", "public/woody-monitor-status.json").strip()
-PUBLIC_STATUS_INTERVAL = _env_int("PUBLIC_STATUS_INTERVAL", 30, min_value=5)
+# The production website rejects snapshots older than 120 seconds. Leave at
+# least 60 seconds of headroom for refresh latency and skipped scheduler ticks.
+PUBLIC_STATUS_MAX_AGE_SECONDS = 120
+PUBLIC_STATUS_INTERVAL = min(60, _env_int("PUBLIC_STATUS_INTERVAL", 45, min_value=5))
 PUBLIC_STATUS_HOST = os.getenv("PUBLIC_STATUS_HOST", "0.0.0.0").strip()
 PUBLIC_STATUS_PORT = _env_int("PUBLIC_STATUS_PORT", int(os.getenv("PORT") or "8080"), min_value=1, max_value=65535)
 TX_DETAILS_CACHE_TTL_SECONDS = _env_int("TX_DETAILS_CACHE_TTL_SECONDS", 45, min_value=1)

@@ -99,7 +99,26 @@ def sync(path, now, fetch_page, fetch_tx, delta):
         _last_logged_hour = hour
 
 
-def report(path, now, mode, previous):
+def _rapid_reversal_counts(rows):
+    """Count non-overlapping adjacent reverse swaps, not intent or misconduct."""
+    last = {}
+    counts = {}
+    for wallet, ts, units in rows:
+        amount = int(units)
+        previous = last.get(wallet)
+        if previous:
+            prev_ts, prev_amount = previous
+            if (ts - prev_ts <= 300 and amount * prev_amount < 0
+                    and min(abs(amount), abs(prev_amount)) * 100
+                    >= max(abs(amount), abs(prev_amount)) * 90):
+                counts[wallet] = counts.get(wallet, 0) + 1
+                last.pop(wallet)
+                continue
+        last[wallet] = (ts, amount)
+    return counts
+
+
+def report(path, now, mode, previous, *, review=False):
     start, end = bounds(now, mode, previous)
     def date_text(ts):
         return datetime.fromtimestamp(ts, BERLIN).strftime("%d.%m.%Y")
@@ -121,11 +140,22 @@ def report(path, now, mode, previous):
                                           (max(start, coverage[0]), until)):
             volume, count = totals.get(wallet, (0, 0))
             totals[wallet] = (volume + abs(int(amount)), count + 1)
+        if review:
+            reversals = _rapid_reversal_counts(db.execute(
+                "SELECT wallet, ts, units FROM trades WHERE ts>=? AND ts<? ORDER BY ts, root",
+                (max(start, coverage[0]), until),
+            ))
+        else:
+            reversals = {}
     for rank, (wallet, (volume, count)) in enumerate(sorted(totals.items(),
             key=lambda row: (-row[1][0], row[0]))[:5], 1):
         whole, frac = divmod(volume, 10**18)
         amount = f"{whole:,}.{frac:018d}".rstrip("0").rstrip(".")
         lines.extend([f"{rank}. {amount} WOODY · {count} swaps", wallet])
+        if reversals.get(wallet, 0) >= 3:
+            lines.append(f"Manual review: {reversals[wallet]} rapid opposite-direction pairs.")
+    if review:
+        lines.append("Review flags only; ranking and reward eligibility are unchanged.")
     if not totals:
         lines.append("No qualifying swaps in the indexed interval.")
     return "\n".join(lines)
