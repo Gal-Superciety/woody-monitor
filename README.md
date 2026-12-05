@@ -138,7 +138,7 @@ Toate variabilele cunoscute sunt listate în `.env.example`. Cele mai importante
 | `LP_SNAPSHOT_CHECK_INTERVAL`, `LP_SNAPSHOT_FILE`, `LP_REWARDS_FILE`, `LP_EXPORT_REWARD_POOL_EGLD` | Configurarea snapshot-urilor LP, fișierului de recompense și fondului implicit pentru export CSV. |
 | `GLOBAL_LP_DUST_EGLD` | Prag minim EGLD estimat sub care pozițiile LP globale sunt ignorate ca dust. |
 | `DATA_DIR`, `LAST_ALERTS_FILE`, `TOP_VOLUME_FILE`, `VOLUME_HISTORY_FILE`, `ROOT_CACHE_FILE` | Locații pentru date persistente locale. |
-| `PUBLIC_STATUS_FILE`, `PUBLIC_STATUS_INTERVAL`, `PUBLIC_STATUS_HOST`, `PUBLIC_STATUS_PORT`, `PORT` | Configurarea statusului public HTTP/JSON; `PORT` este util pe platforme PaaS, iar `PUBLIC_STATUS_PORT` are prioritate. |
+| `PUBLIC_STATUS_FILE`, `PUBLIC_STATUS_INTERVAL`, `PUBLIC_STATUS_HOST`, `PUBLIC_STATUS_PORT`, `PORT` | Configurarea statusului public HTTP/JSON; `PORT` este util pe platforme PaaS, iar `PUBLIC_STATUS_PORT` are prioritate. Actualizare implicită la 30 s, plafonată la 30 s pentru a limita pauza între actualizări lente. Datele expiră la 120 s. |
 | `WOODY_APP_URL` | Destinația redirectului de la domeniul tehnic Railway către Command Center public. |
 
 ## Alerte și în grupul de Telegram (nu doar privat)
@@ -216,6 +216,7 @@ erd1qqqqqqqqqqqqqpgqvmgnk26tfvz6sj5yasw7p6yfvqpv628d2jpsnvmeaz
 ### Comenzi Telegram
 - `/lp_holders` — afișează holderii LP, cantitatea de LP deținută și valoarea estimată în EGLD.
 - `/lp_leaderboard` — afișează clasamentul live până la finalizarea campaniei, apoi clasamentul salvat la finalul lunii; poți cere și o lună anume, de exemplu `/lp_leaderboard 2026-11`.
+- `/traders 14d` — top 5 din perioada curentă; `previous` selectează perioada precedentă. Adminul poate adăuga `review` în privat pentru semnalarea a cel puțin trei perechi de swapuri opuse, cu volume comparabile, la cel mult 5 minute. Semnalarea nu schimbă clasamentul sau eligibilitatea.
 - `/lp_snapshots` — listează snapshot-urile salvate pentru luna curentă și programul automat de snapshot.
 - `/lp_rewards X` — calculează distribuția pentru un fond lunar de `X` EGLD folosind doar valoarea USD/USDT-echivalentă din snapshot-ul final al lunii. Snapshot-urile din 1 și 15 sunt păstrate pentru monitorizare. Nu trimite EGLD automat. Exemplu: `/lp_rewards 5`.
 - `/lp_export` — generează CSV cu valoarea de la finalul lunii pentru fiecare wallet, procentul din total și recompensa calculată în EGLD.

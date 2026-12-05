@@ -12,6 +12,7 @@ import calendar
 import csv
 import math
 import base64
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, time as datetime_time
 from zoneinfo import ZoneInfo
@@ -101,6 +102,11 @@ PUBLIC_POOL_RESERVES_CACHE_TTL_SECONDS = max(
     30, int(os.getenv("PUBLIC_POOL_RESERVES_CACHE_TTL_SECONDS", "60"))
 )
 PUBLIC_POOL_RESERVES_CACHE_REFRESHING = False
+# Dashboard signals should reuse the same pool observations per build, even if
+# a slow build outlives the per-pool cache. Telegram and LP jobs remain separate.
+DASHBOARD_BUILD_CACHE: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "dashboard_build_cache", default=None,
+)
 LAST_ALERT_SENT_AT = 0
 LAST_TX_PROCESSED = ""
 LAST_ROOT_PROCESSED_AT = 0
@@ -126,7 +132,6 @@ VOLUME_HISTORY_FILE = os.getenv("VOLUME_HISTORY_FILE", "data/volume_history.json
 ROOT_CACHE_FILE = os.getenv("ROOT_CACHE_FILE", "data/root_cache.json").strip()
 PUBLIC_STATUS_FILE = os.getenv("PUBLIC_STATUS_FILE", "public/woody-monitor-status.json").strip()
 WOODY_APP_URL = os.getenv("WOODY_APP_URL", "https://woody-website.vercel.app/app").strip()
-PUBLIC_STATUS_INTERVAL = int(os.getenv("PUBLIC_STATUS_INTERVAL", "30"))
 PUBLIC_STATUS_HOST = os.getenv("PUBLIC_STATUS_HOST", "0.0.0.0").strip()
 PUBLIC_STATUS_PORT = int(
     os.getenv("PUBLIC_STATUS_PORT")
@@ -1709,10 +1714,10 @@ def _fetch_public_pool_reserves() -> List[Dict[str, Any]]:
         # OneDex stores many pairs in one smart contract; deduplicate pair IDs,
         # not the shared contract address.
         key = f"{address}:{lp_id}" if str(pool.get("dex") or "") == "OneDex" else address
-        snap = get_configured_pool_snapshot(pool)
         if key in seen:
             continue
         seen.add(key)
+        snap = get_configured_pool_snapshot(pool)
         if not snap.get("ok"):
             pools.append({"dex": str(pool.get("dex") or "DEX"), "pair": str(pool.get("name") or "WOODY pool"), "address": address, "status": "unavailable", "reason": str(snap.get("reason") or "pool data unavailable"), "valuation": "not_verified"})
             continue
@@ -1810,6 +1815,14 @@ def build_public_liquidity(woody_price: float, pools: List[Dict[str, Any]]) -> D
 
 
 def build_dashboard_status_payload() -> Dict[str, Any]:
+    token = DASHBOARD_BUILD_CACHE.set({})
+    try:
+        return _build_dashboard_status_payload()
+    finally:
+        DASHBOARD_BUILD_CACHE.reset(token)
+
+
+def _build_dashboard_status_payload() -> Dict[str, Any]:
     rec = build_ai_recommendation()
     token_stats = get_token_market_stats()
     trim_old_volume_entries(24)
@@ -1873,9 +1886,10 @@ async def status_json_handler(_: web.Request) -> web.Response:
         )
     payload = dict(payload)
     updated_at = safe_int(payload.get("updatedAt"), 0)
+    age = time.time() - updated_at if updated_at else None
     payload["freshness"] = {
-        "ageSeconds": max(0, int(time.time()) - updated_at) if updated_at else None,
-        "stale": not updated_at or time.time() - updated_at > max(120, PUBLIC_STATUS_INTERVAL * 3),
+        "ageSeconds": max(0, int(age)) if age is not None else None,
+        "stale": age is None or age > PUBLIC_STATUS_MAX_AGE_SECONDS or age < -60,
     }
     logger.info("PUBLIC STATUS ENDPOINT SERVED")
     return web.json_response(payload, content_type="application/json", headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
@@ -2206,15 +2220,12 @@ def get_onedex_woody_pool_snapshot() -> Dict[str, Any]:
     }
 
 
-def get_onedex_woody_one_pool_snapshot() -> Dict[str, Any]:
-    """Read pair-specific WOODY/ONE reserves from OneDex view endpoints.
-
-    OneDex keeps many pairs in one smart contract, so account ESDT balances are
-    aggregate balances and must never be presented as a single pool's reserves.
-    """
-    pair_id = int(ONEDEX_WOODY_ONE_PAIR_ID)
+def _get_exact_onedex_snapshot(
+    pair_id: int, quote_token: str, expected_lp: str, label: str,
+) -> Dict[str, Any]:
+    """Read and verify a single pair from the shared OneDex contract."""
     if pair_id <= 0:
-        return {"label": "WOODY/ONE", "ok": False, "reason": "OneDex WOODY/ONE pair ID not confirmed"}
+        return {"label": label, "ok": False, "reason": f"OneDex {label} pair ID not confirmed"}
     pair_arg = format(pair_id, "x")
     if len(pair_arg) % 2:
         pair_arg = "0" + pair_arg
@@ -2226,7 +2237,7 @@ def get_onedex_woody_one_pool_snapshot() -> Dict[str, Any]:
     lp_id_raw = _vm_query_scalar("getPairLpTokenId", [pair_arg])
 
     if None in (first_id_raw, second_id_raw, first_reserve_raw, second_reserve_raw):
-        return {"label": "WOODY/ONE", "ok": False, "reason": "OneDex pair view unavailable"}
+        return {"label": label, "ok": False, "reason": "OneDex pair view unavailable"}
 
     try:
         first_id = first_id_raw.decode("utf-8")
@@ -2235,40 +2246,49 @@ def get_onedex_woody_one_pool_snapshot() -> Dict[str, Any]:
         first_raw = int.from_bytes(first_reserve_raw, "big")
         second_raw = int.from_bytes(second_reserve_raw, "big")
     except Exception:
-        return {"label": "WOODY/ONE", "ok": False, "reason": "OneDex pair view decode failed"}
+        return {"label": label, "ok": False, "reason": "OneDex pair view decode failed"}
 
-    expected = {WOODY, ONE}
+    expected = {WOODY, quote_token}
     if {first_id, second_id} != expected:
         logger.warning("OneDex pair id mismatch", extra={"pair_id": pair_id, "first": first_id, "second": second_id})
-        return {"label": "WOODY/ONE", "ok": False, "reason": "OneDex pair id/token verification failed"}
-    if lp_id != "WOODYONE-826f23":
-        return {"label": "WOODY/ONE", "ok": False, "reason": "OneDex LP token verification failed"}
+        return {"label": label, "ok": False, "reason": "OneDex pair id/token verification failed"}
+    if lp_id != expected_lp:
+        return {"label": label, "ok": False, "reason": "OneDex LP token verification failed"}
 
-    metadata = {WOODY: get_token_metadata(WOODY), ONE: get_token_metadata(ONE)}
+    metadata = {WOODY: get_token_metadata(WOODY), quote_token: get_token_metadata(quote_token)}
     decimals = {
         WOODY: safe_int(metadata[WOODY].get("decimals"), 18),
-        ONE: safe_int(metadata[ONE].get("decimals"), 18),
+        quote_token: safe_int(metadata[quote_token].get("decimals"), 18),
     }
     amounts = {
         first_id: first_raw / (10 ** decimals[first_id]),
         second_id: second_raw / (10 ** decimals[second_id]),
     }
     woody_amount = safe_float(amounts.get(WOODY))
-    one_amount = safe_float(amounts.get(ONE))
-    if woody_amount <= 0 or one_amount <= 0:
-        return {"label": "WOODY/ONE", "ok": False, "reason": "OneDex pair reserves are empty"}
+    quote_amount = safe_float(amounts.get(quote_token))
+    if woody_amount <= 0 or quote_amount <= 0:
+        return {"label": label, "ok": False, "reason": "OneDex pair reserves are empty"}
 
     return {
-        "label": "WOODY/ONE",
+        "label": label,
         "ok": True,
         "woody_amount": woody_amount,
-        "pair_token": ONE,
-        "pair_symbol": "ONE",
-        "pair_amount": one_amount,
+        "pair_token": quote_token,
+        "pair_symbol": quote_token.split("-", 1)[0],
+        "pair_amount": quote_amount,
         "pair_id": pair_id,
         "lp_token": lp_id,
         "reserve_source": "OneDex viewPair storage endpoints",
     }
+
+
+
+def get_onedex_woody_one_pool_snapshot() -> Dict[str, Any]:
+    return _get_exact_onedex_snapshot(ONEDEX_WOODY_ONE_PAIR_ID, ONE, "WOODYONE-826f23", "WOODY/ONE")
+
+
+def get_onedex_woody_bober_pool_snapshot() -> Dict[str, Any]:
+    return _get_exact_onedex_snapshot(ONEDEX_WOODY_BOBER_PAIR_ID, BOBER, "WOODYBOBER-1a1703", "WOODY/BOBER")
 
 
 def get_pool_snapshot(pool_address: str, label: str) -> Dict[str, Any]:
@@ -2376,52 +2396,31 @@ def get_configured_pool_snapshot(
     pool_address = str(pool.get("pair_address") or "").strip()
     lp_token = str(pool.get("lp_token") or "").strip()
 
-    if lp_token == "WOODYBOBER-1a1703":
-        if not pool_address:
-            return {"label": label, "ok": False, "reason": "pair address missing"}
-        if not allow_indexer_fallback:
-            return {
-                "label": label, "ok": False,
-                "reason": "OneDex WOODY/BOBER pair ID is unverified; indexer data is not allowed for this calculation",
-            }
-        cache_key = f"{pool_address}:{lp_token}"
-        now = time.time()
-        cached = POOL_SNAPSHOT_CACHE.get(cache_key)
-        if cached and now - cached[1] < POOL_SNAPSHOT_TTL_SECONDS:
-            return cached[0]
-        snap = dict(get_onedex_woody_bober_public_quote())
-        snap["label"] = label
-        if snap.get("ok"):
-            woody_price = safe_float((get_best_price() or {}).get("price_usd"))
-            woody_amount = safe_float(snap.get("woody_amount"))
-            snap["pool_value_usd"] = (
-                2 * woody_amount * woody_price
-                if woody_amount > 0 and woody_price > 0 else 0.0
-            )
-            snap["value_reason"] = (
-                "" if snap["pool_value_usd"] > 0
-                else "WOODY USD reference price unavailable"
-            )
-        POOL_SNAPSHOT_CACHE[cache_key] = (snap, now)
-        return snap
+    if not pool_address:
+        return {"label": label, "ok": False, "reason": "pair address missing"}
 
-    if lp_token != "WOODYONE-826f23":
-        if not pool_address:
-            return {"label": label, "ok": False, "reason": "pair address missing"}
+    if lp_token == "WOODYBOBER-1a1703":
+        exact_reader = get_onedex_woody_bober_pool_snapshot
+        indexer_reader = get_onedex_woody_bober_public_quote
+    elif lp_token == "WOODYONE-826f23":
+        exact_reader = get_onedex_woody_one_pool_snapshot
+        indexer_reader = get_onedex_woody_one_public_quote
+    else:
         return get_pool_snapshot(pool_address, label)
 
-    cache_key = f"{pool_address}:WOODYONE-826f23"
+    cache_key = f"{pool_address}:{lp_token}:{'indicative' if allow_indexer_fallback else 'exact'}"
     now = time.time()
     cached = POOL_SNAPSHOT_CACHE.get(cache_key)
     if cached and now - cached[1] < POOL_SNAPSHOT_TTL_SECONDS:
-        cached_source = str(cached[0].get("reserve_source") or "")
-        cached_is_indexer = "DexScreener" in cached_source
-        if allow_indexer_fallback or not cached_is_indexer:
-            return cached[0]
+        return cached[0]
 
-    snap = get_onedex_woody_one_pool_snapshot()
-    if not snap.get("ok") and allow_indexer_fallback:
-        snap = get_onedex_woody_one_public_quote()
+    snap = exact_reader()
+    if not snap.get("ok"):
+        if allow_indexer_fallback:
+            snap = indexer_reader()
+        else:
+            snap = {**snap, "reason": (snap.get("reason") or "OneDex pair unavailable")
+                    + "; indexer data is not allowed for this calculation"}
     snap = dict(snap)
     snap["label"] = label
     if snap.get("ok"):
@@ -2435,16 +2434,26 @@ def get_configured_pool_snapshot(
             "" if snap["pool_value_usd"] > 0
             else "WOODY USD reference price unavailable"
         )
-    POOL_SNAPSHOT_CACHE[cache_key] = (snap, now)
+    POOL_SNAPSHOT_CACHE[cache_key] = (snap, time.time())
+    if snap.get("ok") and "DexScreener" not in str(snap.get("reserve_source") or ""):
+        for mode in ("exact", "indicative"):
+            POOL_SNAPSHOT_CACHE[f"{pool_address}:{lp_token}:{mode}"] = POOL_SNAPSHOT_CACHE[cache_key]
     return snap
+
 
 def get_active_lp_pool_snapshots() -> List[Dict[str, Any]]:
     """Read every active configured LP pair, not just unique smart contracts."""
-    return [
+    build_cache = DASHBOARD_BUILD_CACHE.get()
+    if build_cache is not None and "active_lp" in build_cache:
+        return build_cache["active_lp"]
+    snapshots = [
         get_configured_pool_snapshot(pool)
         for pool in LP_POOLS
         if str(pool.get("status") or "") == "active"
     ]
+    if build_cache is not None:
+        build_cache["active_lp"] = snapshots
+    return snapshots
 
 
 def _extract_vm_return_data(payload: Any) -> List[str]:
@@ -3643,7 +3652,7 @@ def get_lp_rewards_text(reward_pool_egld: float) -> str:
     lines = ["🎁 *WOODY LP Rewards — Monthly estimated USD-weighted*",
              f"Reward pool: *{reward_pool_egld:,.6f} EGLD*",
              f"Reward basis: final snapshot *{data.get('reward_snapshot_date') or 'missing'}* (USD/USDT equivalent)",
-             "_Pool reserve-ratio values are estimates; OneDex WOODY/BOBER reserves come from a public indexer._", ""]
+             "_Pool reserve-ratio values are estimates; a snapshot may include indicative indexer data._", ""]
     for row in data["rows"]:
         lines.append(f"`{short_wallet(str(row.get('wallet')))}` "
                      f"{fmt_usd(row.get('month_end_usd'))} | "
@@ -5635,10 +5644,12 @@ async def greeting_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def dashboard_status_job(_: ContextTypes.DEFAULT_TYPE) -> None:
+    started = time.monotonic()
     try:
         await asyncio.to_thread(write_dashboard_status_json)
+        logger.info("Public dashboard refresh completed in %.2fs", time.monotonic() - started)
     except Exception as e:
-        logger.warning("Failed to update dashboard JSON: %s", e)
+        logger.warning("Failed to update dashboard JSON after %.2fs: %s", time.monotonic() - started, e)
 
 
 async def trader_index_job(_: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5659,11 +5670,18 @@ async def traders_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     from core import trader_board
 
     args = [arg.lower() for arg in (context.args or ["month"])]
+    review = args[-1] == "review"
+    if review:
+        if (not update.effective_chat or update.effective_chat.type != "private"
+                or not is_admin_user(update.effective_user.id if update.effective_user else None)):
+            await update.effective_message.reply_text("Trader review is available only to the admin in private chat.")
+            return
+        args = args[:-1]
     if args not in (["month"], ["14d"], ["month", "previous"], ["14d", "previous"]):
         await update.effective_message.reply_text("Usage: /traders month|14d [previous]")
         return
     message = await asyncio.to_thread(trader_board.report, data_path("data/traders.sqlite3"),
-                                      int(time.time()), args[0], len(args) == 2)
+                                      int(time.time()), args[0], len(args) == 2, review=review)
     await update.effective_message.reply_text(message)
 
 
@@ -5781,7 +5799,10 @@ def main() -> None:
     register_morning_market_brief(app.job_queue)
     app.job_queue.run_repeating(check_holders, interval=CHECK_HOLDERS_INTERVAL, first=20)
     app.job_queue.run_repeating(process_pending_roots, interval=3, first=5)
-    app.job_queue.run_repeating(dashboard_status_job, interval=PUBLIC_STATUS_INTERVAL, first=10)
+    app.job_queue.run_repeating(
+        dashboard_status_job, interval=PUBLIC_STATUS_INTERVAL, first=10,
+        name="woody_dashboard_status", job_kwargs={"coalesce": True, "max_instances": 1},
+    )
     app.job_queue.run_repeating(lp_snapshot_job, interval=LP_SNAPSHOT_CHECK_INTERVAL, first=30)
     # Extra month-end retry; normal hourly job also checks after 23:00 Berlin.
     # Already-saved checkpoints are skipped, so a second run cannot overwrite.
