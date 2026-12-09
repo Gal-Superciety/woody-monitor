@@ -1,0 +1,114 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import requests
+from core import xoxno_risk_alerts as risk
+
+KEY = "XLEND-18dc6f-01"
+KEY2 = "XLEND-18dc6f-02"
+
+def encode(n):
+    raw = n.to_bytes((n.bit_length()+7)//8,"big")
+    return [len(raw).to_bytes(4,"big") + raw + b"\x00\x00\x00\x1b"]
+
+class Detector(unittest.TestCase):
+    def test_exact_boundaries(self):
+        for hf in (risk.ONE, risk.ONE+1, risk.NEAR):
+            self.assertEqual(risk.decision(None,(hf,False)),("near","near"))
+        self.assertEqual(risk.decision(None,(risk.NEAR+1,False)),(None,None))
+
+    def test_no_repeat_and_separate_escalation(self):
+        self.assertEqual(risk.decision("near",(risk.ONE,False)),("near",None))
+        self.assertEqual(risk.decision("near",(risk.ONE-1,True)),("eligible","eligible"))
+        self.assertEqual(risk.decision("eligible",(risk.ONE-1,True)),("eligible",None))
+        self.assertEqual(risk.decision(None,(risk.ONE-1,True)),(None,None))
+
+    def test_rearm_and_unknown_dont_reset(self):
+        self.assertEqual(risk.decision("near",None),("near",None))
+        self.assertEqual(risk.decision("near",(risk.ONE-1,False)),("near",None))
+        self.assertEqual(risk.decision("near",(risk.RESET-1,False)),("near",None))
+        self.assertEqual(risk.decision("near",(risk.RESET,False)),(None,None))
+
+    def test_protocol_scale_and_contradiction(self):
+        vm = Mock()
+        vm.query.side_effect = [[b""],encode(risk.ONE+1)]
+        self.assertEqual(risk.read_position(KEY,vm=vm),(risk.ONE+1,False))
+        vm.query.side_effect = [[b"\x01"],encode(risk.ONE)]
+        self.assertIsNone(risk.read_position(KEY,vm=vm))
+        vm.query.side_effect = [[b""],[b"invalid"]]
+        self.assertIsNone(risk.read_position(KEY,vm=vm))
+        vm.query.side_effect = requests.ReadTimeout
+        self.assertIsNone(risk.read_position(KEY,vm=vm))
+
+    def test_stale(self):
+        vm = Mock()
+        vm.query.side_effect = [[b""],encode(risk.ONE+1)]
+        with patch.object(risk.time,"monotonic",side_effect=[0,13]):
+            self.assertIsNone(risk.read_position(KEY,vm=vm))
+
+    def test_api_leaderboard_only_hints(self):
+        session = Mock()
+        r = session.get.return_value
+        r.content = b"example"
+        r.json.return_value = [
+           {"identifier":KEY,"borrowed":12,"healthFactor":1.02},
+           {"identifier":KEY2,"borrowed":0,"healthFactor":1.01},
+           {"identifier":"unrelated-01","borrowed":90,"healthFactor":1.01},
+           {"identifier":"XLEND-18dc6f-03","borrowed":10,"healthFactor":"NaN"},
+        ]
+        self.assertEqual(risk.discover(session=session),([KEY],1))
+        self.assertTrue(session.get.call_args.kwargs["allow_redirects"] is False)
+
+    def test_nft_fallback_source_filters_and_rotates(self):
+        session=Mock()
+        response=session.get.return_value
+        response.content=b"fixture"
+        response.json.side_effect=[[{"identifier":KEY},{"identifier":"wrong-01"}],
+                                   [{"identifier":KEY},{"identifier":KEY2}]]
+        self.assertEqual(risk.sample_nfts(session=session,bucket=2),[KEY,KEY2])
+        self.assertEqual([x.kwargs["params"]["from"] for x in session.get.call_args_list],[0,24])
+
+    def test_flag_is_independent_and_owner_only(self):
+        with patch.dict(os.environ,{"ENABLE_XOXNO_PRIVATE_RISK_ALERTS":"true","ADMIN_TELEGRAM_ID":"-123"},clear=True):
+            self.assertTrue(risk.enabled())
+            self.assertIsNone(risk.owner_id())
+        with patch.dict(os.environ,{"ENABLE_XOXNO_LENDING_WATCH":"true"},clear=True):
+            self.assertFalse(risk.enabled())
+
+class LiveJob(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_delivery_restart_dedupe_escalation(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
+          "DATA_DIR":d,"ENABLE_XOXNO_PRIVATE_RISK_ALERTS":"true",
+          "ADMIN_TELEGRAM_ID":"123","TELEGRAM_GROUP_ID":"456"},clear=True):
+            ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=7))))
+            with patch.object(risk,"collect",return_value=({KEY:(risk.ONE+1,False)},1)):
+                await risk.run(ctx)
+                await risk.run(ctx)
+            ctx.bot.send_message.assert_awaited_once()
+            self.assertEqual(ctx.bot.send_message.call_args.kwargs["chat_id"],123)
+            self.assertIn("încă neeligibilă",ctx.bot.send_message.call_args.kwargs["text"])
+            path=Path(d)/"xoxno_early_risk_state.json"
+            self.assertEqual(risk.load(path),{KEY:"near"})
+            with patch.object(risk,"collect",return_value=({KEY:(risk.ONE-1,True)},1)):
+                await risk.run(ctx)
+                await risk.run(ctx)
+            self.assertEqual(ctx.bot.send_message.await_count,2)
+            self.assertIn("Eligibilă acum",ctx.bot.send_message.call_args.kwargs["text"])
+            self.assertEqual(risk.load(path),{KEY:"eligible"})
+
+    async def test_unknown_delivery_and_corrupt_state(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
+          "DATA_DIR":d,"ENABLE_XOXNO_PRIVATE_RISK_ALERTS":"true","ADMIN_TELEGRAM_ID":"123"},clear=True):
+            ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError)))
+            with patch.object(risk,"collect",return_value=({KEY:(risk.ONE+1,False)},1)):
+                await risk.run(ctx)
+            path=Path(d)/"xoxno_early_risk_state.json"
+            self.assertEqual(risk.load(path),{})
+            path.write_text("invalid",encoding="utf-8")
+            ctx.bot.send_message.reset_mock()
+            await risk.run(ctx)
+            ctx.bot.send_message.assert_not_called()

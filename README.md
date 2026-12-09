@@ -685,3 +685,17 @@ The bot individually sends alerts to both private recipients, so a blocked
 subscriber does not interrupt attempts to deliver to the owner.
 Successful deployment itself does **not** enroll a named Telegram account.
 The owner must issue the invite, send it privately, and the person must join.
+
+### Optional XOXNO preventive warnings
+
+`ENABLE_XOXNO_PRIVATE_RISK_ALERTS=true` enables an independent read-only
+four-minute job for the existing owner DM only (`ADMIN_TELEGRAM_ID`). The
+browser/API leaderboard is a bounded discovery hint (up to 300 entries per
+poll), supplemented by a rotating sample of 16 position NFTs; the Controller must agree on both current health factor and
+liquidation eligibility. A single warning is sent at health factor
+1.00–1.05 inclusive, then one escalation if the previously warned position
+becomes contract-eligible. Recovery to 1.08 rearms the warning. Missing,
+contradictory or stale reads do not send or reset alerts. Notifications are
+batched, and dedupe state is kept in the worker's persistent data directory.
+No Hatom, other XOXNO alerts, Telegram group/subscriber delivery, routes,
+wallet keys, or execution were changed. No claim of complete risk coverage.

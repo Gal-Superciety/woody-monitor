@@ -661,6 +661,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 def register(app: Application) -> None:
+    from core.xoxno_risk_alerts import register as register_risk_alerts
+    register_risk_alerts(app)
     app.add_handler(CommandHandler("xoxno_status", status_command))
     app.add_handler(CommandHandler("xoxno_scan", scan_command))
     app.add_handler(CommandHandler("xoxno_report", scan_command))
