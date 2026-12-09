@@ -112,3 +112,33 @@ class LiveJob(unittest.IsolatedAsyncioTestCase):
             ctx.bot.send_message.reset_mock()
             await risk.run(ctx)
             ctx.bot.send_message.assert_not_called()
+
+    async def test_only_selected_enrolled_private_recipient_and_independent_retry(self):
+        from core import liquidation_access as access
+
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
+          "DATA_DIR":d,"ENABLE_XOXNO_PRIVATE_RISK_ALERTS":"true",
+          "ADMIN_TELEGRAM_ID":"123","XOXNO_PRIVATE_RISK_SECOND_TELEGRAM_ID":"456",
+          "TELEGRAM_GROUP_CHAT_ID":"-456"},clear=True):
+            self.assertTrue(access.join(access.create_invite(), 789, "other"))
+            self.assertIsNone(risk.invited_recipient(123))
+            self.assertTrue(access.join(access.create_invite(), 456, "chosen"))
+            async def delivery(*, chat_id, text):
+                if chat_id == 456 and len(ctx.bot.send_message.call_args_list) == 2:
+                    raise RuntimeError("blocked")
+                return SimpleNamespace(message_id=7)
+            ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(side_effect=delivery)))
+            with patch.object(risk,"collect",return_value=({KEY:(risk.ONE+1,False)},1)):
+                await risk.run(ctx)
+                await risk.run(ctx)
+                await risk.run(ctx)
+            self.assertEqual([x.kwargs["chat_id"] for x in ctx.bot.send_message.call_args_list],[123,456,456])
+            with patch.object(risk,"collect",return_value=({KEY:(risk.ONE-1,True)},1)):
+                await risk.run(ctx)
+            self.assertEqual([x.kwargs["chat_id"] for x in ctx.bot.send_message.call_args_list][-2:],[123,456])
+
+    async def test_invalid_or_group_second_id_never_becomes_a_target(self):
+        with patch.object(risk,"recipient_ids",return_value=[123,456,-456]):
+            for raw in ("", "-456", "@username", "123", "789"):
+                with patch.dict(os.environ,{"XOXNO_PRIVATE_RISK_SECOND_TELEGRAM_ID":raw},clear=True):
+                    self.assertIsNone(risk.invited_recipient(123))

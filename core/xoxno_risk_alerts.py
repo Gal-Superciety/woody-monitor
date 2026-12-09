@@ -1,4 +1,4 @@
-"""Owner-only XOXNO MultiversX early warnings. No signing or transactions."""
+"""Private XOXNO MultiversX early warnings. No signing or transactions."""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,7 @@ from pathlib import Path
 import requests
 
 from core.hatom_onchain import VmClient
+from core.liquidation_access import recipient_ids
 from core.xoxno_lending_watch import CONTROLLER
 
 LOGGER = logging.getLogger(__name__)
@@ -208,46 +209,77 @@ def caption(updates: list[tuple[str,str,int]]) -> str:
     return "\n".join(lines)
 
 
+def invited_recipient(owner: int) -> int | None:
+    raw = os.getenv("XOXNO_PRIVATE_RISK_SECOND_TELEGRAM_ID", "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", raw):
+        return None
+    target = int(raw)
+    return target if target != owner and target in recipient_ids() else None
+
+
+async def deliver(context, chat_id, path, old, readings) -> int:
+    state = dict(old)
+    new = []
+    for key, reading in readings.items():
+        value, event = decision(old.get(key), reading)
+        if value is None:
+            state.pop(key, None)
+        elif event is None:
+            state[key] = value
+        elif reading:
+            new.append((key, event, reading[0]))
+    new.sort(key=lambda row: (row[1] != "eligible", row[2]))
+    batch = []
+    for key, event, hf in new:
+        if len(batch) == 5:
+            break
+        if key in state or len(state) < MAX_TRACKED:
+            state[key] = event
+            batch.append((key, event, hf))
+    if batch:
+        msg = await context.bot.send_message(chat_id=chat_id, text=caption(batch))
+        if not msg or not getattr(msg, "message_id", None):
+            raise ValueError("Telegram did not confirm delivery")
+    save(path, state)
+    return len(batch)
+
+
 async def run(context) -> None:
-    target = owner_id()
-    if not enabled() or not target:
+    owner = owner_id()
+    if not enabled() or not owner:
         return
     path = state_path()
+    secondary = invited_recipient(owner)
+    candidates = [(owner, path, "owner")]
+    if secondary:
+        candidates.append((secondary, path.with_name(f"xoxno_early_risk_subscriber_{secondary}.json"), "second"))
+    ready = []
+    tracked = {}
+    for chat_id, file, kind in candidates:
+        try:
+            old = load(file)
+            save(file, old)
+            tracked.update(old)
+            ready.append((chat_id, file, kind, old))
+        except (OSError, ValueError) as exc:
+            LOGGER.warning("XOXNO_PRIVATE_RISK_STATE_UNAVAILABLE | recipient=%s | error=%s", kind, type(exc).__name__)
+    if not ready:
+        return
     try:
-        old = load(path)
-        # Probe writable durable storage before attempting delivery.
-        save(path, old)
-        readings,pages = await asyncio.to_thread(collect, old)
-        state = dict(old)
-        new = []
-        for key, reading in readings.items():
-            value, event = decision(old.get(key),reading)
-            if value is None:
-                state.pop(key,None)
-            elif event is None:
-                state[key] = value
-            elif reading:
-                new.append((key,event,reading[0]))
-        # Escalations first; keep undelivered transitions eligible to retry.
-        new.sort(key=lambda row:(row[1] != "eligible",row[2]))
-        batch = []
-        for key, event, hf in new:
-            if len(batch) == 5:
-                break
-            if key in state or len(state) < MAX_TRACKED:
-                state[key] = event
-                batch.append((key,event,hf))
-        if batch:
-            msg = await context.bot.send_message(chat_id=target, text=caption(batch))
-            if not msg or not getattr(msg,"message_id",None):
-                raise ValueError("Telegram did not confirm delivery")
-        save(path, state)
-        LOGGER.info("XOXNO_PRIVATE_RISK_SCAN | pages=%s | checked=%s | verified=%s | sent=%s",
-                    pages,len(readings),sum(v is not None for v in readings.values()),len(batch))
+        readings, pages = await asyncio.to_thread(collect, tracked)
     except (OSError, ValueError, requests.RequestException) as exc:
         LOGGER.warning("XOXNO_PRIVATE_RISK_SCAN_SKIPPED | error=%s", type(exc).__name__)
-    except Exception as exc:
-        LOGGER.warning("XOXNO_PRIVATE_RISK_DELIVERY_UNCONFIRMED | error=%s", type(exc).__name__)
+        return
+    sent = {"owner": 0, "second": 0}
+    for chat_id, file, kind, old in ready:
+        if kind == "second" and invited_recipient(owner) != chat_id:
+            continue
+        try:
+            sent[kind] = await deliver(context, chat_id, file, old, readings)
+        except Exception as exc:
+            LOGGER.warning("XOXNO_PRIVATE_RISK_DELIVERY_UNCONFIRMED | recipient=%s | error=%s", kind, type(exc).__name__)
+    LOGGER.info("XOXNO_PRIVATE_RISK_SCAN | pages=%s | checked=%s | verified=%s | sent=%s | second_sent=%s",
+                pages, len(readings), sum(v is not None for v in readings.values()), sent["owner"], sent["second"])
 
 
 def register(app) -> None:
