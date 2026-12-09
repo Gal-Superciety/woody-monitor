@@ -13,9 +13,10 @@ from decimal import Decimal
 from pathlib import Path
 
 import requests
+from telegram.error import TelegramError
 
 from core.hatom_onchain import VmClient
-from core.liquidation_access import recipient_ids
+from core.liquidation_access import find_subscriber_by_username, recipient_ids
 from core.xoxno_lending_watch import CONTROLLER
 
 LOGGER = logging.getLogger(__name__)
@@ -217,6 +218,39 @@ def invited_recipient(owner: int) -> int | None:
     return target if target != owner and target in recipient_ids() else None
 
 
+async def resolve_second_chat(bot, owner: int) -> int | None:
+    if os.getenv("XOXNO_PRIVATE_RISK_SECOND_TELEGRAM_ID", "").strip():
+        return invited_recipient(owner)
+    handle = os.getenv("XOXNO_PRIVATE_RISK_SECOND_USERNAME", "").strip().removeprefix("@").casefold()
+    if not re.fullmatch(r"[a-z0-9_]{5,32}", handle):
+        return None
+    candidate = find_subscriber_by_username(handle)
+    if not candidate or candidate == owner or candidate not in recipient_ids():
+        LOGGER.info("XOXNO_PRIVATE_RISK_SECOND_PENDING | reason=not_uniquely_enrolled")
+        return None
+    pin = state_path().with_name(f"xoxno_early_risk_pin_{handle}.json")
+    try:
+        try:
+            if pin.stat().st_size > 512:
+                raise ValueError("Invalid recipient pin")
+            pinned = json.loads(pin.read_text(encoding="utf-8"))
+            if pinned != {"id": str(candidate)}:
+                LOGGER.warning("XOXNO_PRIVATE_RISK_SECOND_PENDING | reason=binding_mismatch")
+                return None
+        except FileNotFoundError:
+            pinned = None
+        chat = await bot.get_chat(candidate, connect_timeout=5, read_timeout=5, pool_timeout=5)
+        if chat.id != candidate or chat.type != "private" or (chat.username or "").casefold() != handle:
+            LOGGER.warning("XOXNO_PRIVATE_RISK_SECOND_PENDING | reason=identity_mismatch")
+            return None
+        if pinned is None:
+            save(pin, {"id": str(candidate)})
+        return candidate
+    except (OSError, ValueError, TelegramError) as exc:
+        LOGGER.warning("XOXNO_PRIVATE_RISK_SECOND_PENDING | reason=%s", type(exc).__name__)
+        return None
+
+
 async def deliver(context, chat_id, path, old, readings) -> int:
     state = dict(old)
     new = []
@@ -249,7 +283,7 @@ async def run(context) -> None:
     if not enabled() or not owner:
         return
     path = state_path()
-    secondary = invited_recipient(owner)
+    secondary = await resolve_second_chat(context.bot, owner)
     candidates = [(owner, path, "owner")]
     if secondary:
         candidates.append((secondary, path.with_name(f"xoxno_early_risk_subscriber_{secondary}.json"), "second"))
@@ -272,7 +306,7 @@ async def run(context) -> None:
         return
     sent = {"owner": 0, "second": 0}
     for chat_id, file, kind, old in ready:
-        if kind == "second" and invited_recipient(owner) != chat_id:
+        if kind == "second" and chat_id not in recipient_ids():
             continue
         try:
             sent[kind] = await deliver(context, chat_id, file, old, readings)
