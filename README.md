@@ -692,6 +692,10 @@ The owner must issue the invite, send it privately, and the person must join.
 four-minute job for the owner DM (`ADMIN_TELEGRAM_ID`). To add exactly one
 recipient, set `XOXNO_PRIVATE_RISK_SECOND_TELEGRAM_ID` to that person's verified
 numeric Telegram ID after they join via the existing private liquidation invite.
+Alternatively set `XOXNO_PRIVATE_RISK_SECOND_USERNAME`: the bot requires a
+unique existing invitee, verifies their current private Telegram chat and
+pins the numeric chat ID so a reassigned handle cannot switch recipients.
+A configured numeric ID takes precedence.
 Other subscribers and groups never receive these warnings. Deduplication is
 per recipient; a failed delivery won't suppress the other recipient's alert.
 The browser/API leaderboard is a bounded discovery hint (up to 300 entries per

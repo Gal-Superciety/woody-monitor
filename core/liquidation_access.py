@@ -161,6 +161,20 @@ def recipient_ids() -> list[int]:
         return [owner]
 
 
+def find_subscriber_by_username(username: str) -> int | None:
+    """Return one existing invitee only; the caller must verify the live chat."""
+    try:
+        with _LOCK:
+            _load()
+            matches = [
+                int(key) for key, details in _SUBSCRIBERS.items()
+                if details["username"].casefold() == username.casefold()
+            ]
+            return matches[0] if len(matches) == 1 else None
+    except (RuntimeError, ValueError, TypeError):
+        return None
+
+
 async def send_liquidation_alert(bot: Any, message: str) -> int:
     """Best-effort fanout; one blocked subscriber must not block the owner."""
     delivered = 0

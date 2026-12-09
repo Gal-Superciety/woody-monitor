@@ -142,3 +142,25 @@ class LiveJob(unittest.IsolatedAsyncioTestCase):
             for raw in ("", "-456", "@username", "123", "789"):
                 with patch.dict(os.environ,{"XOXNO_PRIVATE_RISK_SECOND_TELEGRAM_ID":raw},clear=True):
                     self.assertIsNone(risk.invited_recipient(123))
+
+    async def test_saved_username_must_match_current_private_chat_and_stays_pinned(self):
+        from core import liquidation_access as access
+
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
+          "DATA_DIR":d,"ADMIN_TELEGRAM_ID":"123",
+          "XOXNO_PRIVATE_RISK_SECOND_USERNAME":"@chosen_user"},clear=True):
+            bot = SimpleNamespace(get_chat=AsyncMock())
+            self.assertIsNone(await risk.resolve_second_chat(bot,123))
+            bot.get_chat.assert_not_called()
+            self.assertTrue(access.join(access.create_invite(),456,"Chosen_User"))
+            bot.get_chat.return_value = SimpleNamespace(id=456,type="group",username="chosen_user")
+            self.assertIsNone(await risk.resolve_second_chat(bot,123))
+            bot.get_chat.return_value = SimpleNamespace(id=456,type="private",username="different")
+            self.assertIsNone(await risk.resolve_second_chat(bot,123))
+            bot.get_chat.return_value = SimpleNamespace(id=456,type="private",username="Chosen_User")
+            self.assertEqual(await risk.resolve_second_chat(bot,123),456)
+            self.assertTrue(access.join(access.create_invite(),789,"chosen_user"))
+            self.assertIsNone(await risk.resolve_second_chat(bot,123))
+            self.assertTrue(access.revoke(456))
+            bot.get_chat.return_value = SimpleNamespace(id=789,type="private",username="chosen_user")
+            self.assertIsNone(await risk.resolve_second_chat(bot,123))
