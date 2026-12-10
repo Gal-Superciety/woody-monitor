@@ -153,7 +153,8 @@ class LiveJob(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(access.join(access.create_invite(), 789, "other"))
             self.assertIsNone(risk.invited_recipient(123))
             self.assertTrue(access.join(access.create_invite(), 456, "chosen"))
-            async def delivery(*, chat_id, text):
+            async def delivery(*, chat_id, text, disable_web_page_preview):
+                self.assertTrue(disable_web_page_preview)
                 if chat_id == 456 and len(ctx.bot.send_message.call_args_list) == 2:
                     raise RuntimeError("blocked")
                 return SimpleNamespace(message_id=7)
