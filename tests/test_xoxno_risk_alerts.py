@@ -10,6 +10,7 @@ from core import xoxno_risk_alerts as risk
 
 KEY = "XLEND-18dc6f-01"
 KEY2 = "XLEND-18dc6f-02"
+WALLET = "erd17xy74ymvw8qupgh3e2pg2y7dp3fxsd0vl6et309yh0t7evz28l5s24y7f5"
 
 def encode(n):
     raw = n.to_bytes((n.bit_length()+7)//8,"big")
@@ -79,7 +80,35 @@ class Detector(unittest.TestCase):
         with patch.dict(os.environ,{"ENABLE_XOXNO_LENDING_WATCH":"true"},clear=True):
             self.assertFalse(risk.enabled())
 
+    def test_owner_lookup_requires_one_unit_and_valid_address(self):
+        with patch.object(risk.requests, "get") as get:
+            r = get.return_value
+            r.status_code = 200
+            r.content = b"fixture"
+            r.json.return_value = [{"address": WALLET, "balance": "1"}]
+            self.assertEqual(risk.current_wallet(KEY), WALLET)
+            get.assert_called_once_with(f"{risk.NFT_FEED}/{KEY}/accounts",
+                                        params={"size": 2}, timeout=4, allow_redirects=False)
+            r.json.return_value *= 2
+            self.assertIsNone(risk.current_wallet(KEY))
+            r.json.return_value = [{"address": WALLET[:-1] + "x", "balance": "1"}]
+            self.assertIsNone(risk.current_wallet(KEY))
+            get.side_effect = requests.ReadTimeout
+            self.assertIsNone(risk.current_wallet(KEY))
+
+    def test_alert_keeps_unresolved_positions(self):
+        msg = risk.caption([(KEY, "near", risk.ONE), (KEY2, "eligible", risk.ONE-1)], {KEY: WALLET})
+        self.assertIn(f"https://explorer.multiversx.com/accounts/{WALLET}", msg)
+        self.assertIn("Portofel deținător: indisponibil la verificare", msg)
+        self.assertIn("factor sub 1", msg)
+
+
 class LiveJob(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        mock = patch.object(risk, "current_wallet", return_value=WALLET)
+        self.wallet_lookup = mock.start()
+        self.addCleanup(mock.stop)
+
     async def test_owner_delivery_restart_dedupe_escalation(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
           "DATA_DIR":d,"ENABLE_XOXNO_PRIVATE_RISK_ALERTS":"true",
@@ -91,6 +120,7 @@ class LiveJob(unittest.IsolatedAsyncioTestCase):
             ctx.bot.send_message.assert_awaited_once()
             self.assertEqual(ctx.bot.send_message.call_args.kwargs["chat_id"],123)
             self.assertIn("încă neeligibilă",ctx.bot.send_message.call_args.kwargs["text"])
+            self.assertIn(WALLET,ctx.bot.send_message.call_args.kwargs["text"])
             path=Path(d)/"xoxno_early_risk_state.json"
             self.assertEqual(risk.load(path),{KEY:"near"})
             with patch.object(risk,"collect",return_value=({KEY:(risk.ONE-1,True)},1)):
@@ -123,7 +153,8 @@ class LiveJob(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(access.join(access.create_invite(), 789, "other"))
             self.assertIsNone(risk.invited_recipient(123))
             self.assertTrue(access.join(access.create_invite(), 456, "chosen"))
-            async def delivery(*, chat_id, text):
+            async def delivery(*, chat_id, text, disable_web_page_preview):
+                self.assertTrue(disable_web_page_preview)
                 if chat_id == 456 and len(ctx.bot.send_message.call_args_list) == 2:
                     raise RuntimeError("blocked")
                 return SimpleNamespace(message_id=7)

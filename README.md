@@ -707,3 +707,7 @@ contradictory or stale reads do not send or reset alerts. Notifications are
 batched, and dedupe state is kept in the worker's persistent data directory.
 No Hatom, other XOXNO alerts, Telegram group delivery, routes,
 wallet keys, or execution were changed. No claim of complete risk coverage.
+
+Each new private warning includes the current position NFT holder and Explorer
+link when a unique unit holder is verified through the public MultiversX API.
+A failed ownership lookup is marked unavailable and does not suppress the warning.
