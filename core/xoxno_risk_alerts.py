@@ -15,7 +15,7 @@ from pathlib import Path
 import requests
 from telegram.error import TelegramError
 
-from core.hatom_onchain import VmClient
+from core.hatom_onchain import VmClient, address_decode
 from core.liquidation_access import find_subscriber_by_username, recipient_ids
 from core.xoxno_lending_watch import CONTROLLER
 
@@ -201,12 +201,38 @@ def collect(tracked: dict[str,str]):
     return readings, pages
 
 
-def caption(updates: list[tuple[str,str,int]]) -> str:
+def current_wallet(key: str) -> str | None:
+    """Resolve the current NFT holder from MultiversX, never a historical owner."""
+    if not ID.fullmatch(key):
+        return None
+    try:
+        r = requests.get(f"{NFT_FEED}/{key}/accounts", params={"size": 2},
+                         timeout=4, allow_redirects=False)
+        if r.status_code != 200 or len(r.content) > 8_192:
+            return None
+        rows = r.json()
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return None
+        if rows[0].get("balance") != "1":
+            return None
+        wallet = rows[0].get("address")
+        address_decode(wallet)
+        return wallet
+    except (ValueError, requests.RequestException):
+        return None
+
+
+def caption(updates: list[tuple[str,str,int]], wallets: dict[str, str | None]) -> str:
     lines = ["XOXNO · Alerte private de lichidare"]
     for key, event, hf in updates:
         state = "Eligibilă acum" if event == "eligible" else "Aproape de prag, încă neeligibilă"
-        lines.append(f"• {key}: {state} (factor {Decimal(hf)/Decimal(ONE):.3f})")
-    lines.append("Citire on-chain. Nu indică profit și nu execută tranzacții.")
+        lines.append(f"• Poziție {key}: {state} (factor {Decimal(hf)/Decimal(ONE):.3f})")
+        wallet = wallets.get(key)
+        if wallet:
+            lines.extend((f"  Portofel deținător: {wallet}", f"  https://explorer.multiversx.com/accounts/{wallet}"))
+        else:
+            lines.append("  Portofel deținător: indisponibil la verificare")
+    lines.append("Prag de lichidare: factor sub 1. Nu indică profit și nu execută tranzacții.")
     return "\n".join(lines)
 
 
@@ -251,7 +277,7 @@ async def resolve_second_chat(bot, owner: int) -> int | None:
         return None
 
 
-async def deliver(context, chat_id, path, old, readings) -> int:
+async def deliver(context, chat_id, path, old, readings, wallets, *, second=False) -> int:
     state = dict(old)
     new = []
     for key, reading in readings.items():
@@ -271,7 +297,13 @@ async def deliver(context, chat_id, path, old, readings) -> int:
             state[key] = event
             batch.append((key, event, hf))
     if batch:
-        msg = await context.bot.send_message(chat_id=chat_id, text=caption(batch))
+        missing = [key for key, _, _ in batch if key not in wallets]
+        found = await asyncio.gather(*(asyncio.to_thread(current_wallet, key) for key in missing))
+        wallets.update(zip(missing, found))
+        if second and chat_id not in recipient_ids():
+            return 0
+        msg = await context.bot.send_message(chat_id=chat_id, text=caption(batch, wallets),
+                                             disable_web_page_preview=True)
         if not msg or not getattr(msg, "message_id", None):
             raise ValueError("Telegram did not confirm delivery")
     save(path, state)
@@ -305,11 +337,12 @@ async def run(context) -> None:
         LOGGER.warning("XOXNO_PRIVATE_RISK_SCAN_SKIPPED | error=%s", type(exc).__name__)
         return
     sent = {"owner": 0, "second": 0}
+    wallets: dict[str, str | None] = {}
     for chat_id, file, kind, old in ready:
         if kind == "second" and chat_id not in recipient_ids():
             continue
         try:
-            sent[kind] = await deliver(context, chat_id, file, old, readings)
+            sent[kind] = await deliver(context, chat_id, file, old, readings, wallets, second=(kind == "second"))
         except Exception as exc:
             LOGGER.warning("XOXNO_PRIVATE_RISK_DELIVERY_UNCONFIRMED | recipient=%s | error=%s", kind, type(exc).__name__)
     LOGGER.info("XOXNO_PRIVATE_RISK_SCAN | pages=%s | checked=%s | verified=%s | sent=%s | second_sent=%s",
