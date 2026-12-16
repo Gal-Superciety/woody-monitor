@@ -3963,13 +3963,15 @@ async def send_alert_to_targets(
     context: ContextTypes.DEFAULT_TYPE,
     image_name: str,
     caption: str,
-) -> None:
+) -> Tuple[int, int]:
+    """Return (attempted, accepted) for Telegram API sends."""
     global LAST_ALERT_SENT_AT
     targets = chat_targets()
     if not targets:
         logger.warning("No alert targets configured")
-        return
+        return 0, 0
 
+    accepted = 0
     for target in targets:
         try:
             resolved_image = image_name if file_exists(image_name) else (BANNER_IMAGE if file_exists(BANNER_IMAGE) else "")
@@ -3988,10 +3990,13 @@ async def send_alert_to_targets(
                     parse_mode=ParseMode.MARKDOWN,
                     disable_web_page_preview=True,
                 )
+            accepted += 1
             logger.info("Alert sent to %s", target)
             LAST_ALERT_SENT_AT = int(time.time())
         except Exception as exc:
             logger.warning("[ALERT ERROR] %s -> %s", target, exc)
+    return len(targets), accepted
+
 
 async def x_official_posts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Relay new original posts from the official WOODY X account."""
@@ -5090,29 +5095,27 @@ async def _process_pending_roots_inner(context: ContextTypes.DEFAULT_TYPE) -> No
                 else:
                     logger.info("PROCESS ROOT | root=%s classified as None (no alert)", root_hash)
 
-                if parsed and parsed.get("type") in {"LIQUIDITY_ADDED", "LIQUIDITY_REMOVED"}:
-                    logger.info(
-                        "ALERT DISPATCH | root=%s type=%s targets=%s",
-                        parsed["root_hash"], parsed["type"], chat_targets(),
-                    )
-                    await send_alert_to_targets(context, choose_image(parsed), message)
-                    logger.info("ALERT SENT | root=%s type=%s", parsed["root_hash"], parsed["type"])
-                elif parsed and _alert_threshold_met(parsed):
+                if parsed and (
+                    parsed.get("type") in {"LIQUIDITY_ADDED", "LIQUIDITY_REMOVED"}
+                    or _alert_threshold_met(parsed)
+                ):
                     logger.info(
                         "ALERT DISPATCH | root=%s type=%s usd=%.2f targets=%s",
-                        parsed["root_hash"], parsed["type"], parsed["swap_usd_value"], chat_targets(),
+                        root_hash, parsed["type"], safe_float(parsed.get("swap_usd_value")),
+                        chat_targets(),
                     )
-                    await send_alert_to_targets(context, choose_image(parsed), message)
+                    attempted, accepted = await send_alert_to_targets(context, choose_image(parsed), message)
+                    if not attempted:
+                        outcome = "SKIP | reason=NO_TARGETS"
+                    elif not accepted:
+                        outcome = "FAILED | reason=TELEGRAM_REJECTED_OR_UNCONFIRMED"
+                    elif accepted < attempted:
+                        outcome = "PARTIAL"
+                    else:
+                        outcome = "SENT"
                     logger.info(
-                        "ALERT SENT | root=%s type=%s wallet=%s woody=%s quote=%s %s dex=%s usd=%s",
-                        parsed["root_hash"],
-                        parsed["type"],
-                        parsed["wallet"],
-                        parsed["woody_amount"],
-                        parsed["quote_amount"],
-                        parsed["quote_token"],
-                        parsed["dex"],
-                        parsed["swap_usd_value"],
+                        "ALERT %s | root=%s type=%s attempted=%d accepted=%d",
+                        outcome, root_hash, parsed["type"], attempted, accepted,
                     )
                 elif parsed:
                     logger.info(
