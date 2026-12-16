@@ -63,3 +63,20 @@ def test_alert_job_dispatch_controls(monkeypatch):
     bot.ROOT_PENDING[ROOT] = {}
     run("live")
     outbound.assert_called_once_with(ROOT)
+
+def test_alert_job_caps_fallback_queue(monkeypatch):
+    outbound = Mock()
+    monkeypatch.setattr(bot, "add_root", outbound)
+    rows = [dict(ROW, txHash=f"{i:064x}") for i in range(12)]
+    monkeypatch.setattr(bot, "get_json", lambda *args, **kw: rows)
+    monkeypatch.setattr(bot.time, "time", lambda: STAMP + rest.LAG + 30)
+    monkeypatch.setattr(bot, "ROOT_PENDING", {})
+    monkeypatch.setattr(bot, "ROOT_PROCESSED", set())
+    monkeypatch.setattr(bot, "ROOT_IN_PROGRESS", set())
+    context = SimpleNamespace(job=SimpleNamespace(data=("live", STAMP - 1)))
+    asyncio.run(bot.liquidity_rest_discovery_job(context))
+    assert outbound.call_count == rest.MAX_ENQUEUE
+    outbound.reset_mock()
+    bot.ROOT_PENDING.update({f"{i + 100:064x}": {} for i in range(rest.PENDING_LIMIT)})
+    asyncio.run(bot.liquidity_rest_discovery_job(context))
+    outbound.assert_not_called()

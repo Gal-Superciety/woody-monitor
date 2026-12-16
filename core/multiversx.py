@@ -5674,10 +5674,16 @@ async def liquidity_rest_discovery_job(context: ContextTypes.DEFAULT_TYPE) -> No
         logger.warning("WOODY LP REST discovery incomplete | mode=%s", mode)
         return
     candidates = liquidity_rest.missing(roots, ROOT_PENDING, ROOT_PROCESSED, ROOT_IN_PROGRESS)
-    if mode == "live":
-        for root in candidates:
+    queued = 0
+    if mode == "live" and int(time.time()) - (end + liquidity_rest.LAG) < liquidity_rest.INTERVAL:
+        available = max(0, liquidity_rest.PENDING_LIMIT - len(ROOT_PENDING))
+        for root in candidates[:min(available, liquidity_rest.MAX_ENQUEUE)]:
             add_root(root)
-    logger.info("WOODY LP REST discovery | mode=%s eligible=%d missing=%d", mode, len(roots), len(candidates))
+            queued += 1
+    logger.info(
+        "WOODY LP REST discovery | mode=%s lp_roots=%d missing=%d queued=%d",
+        mode, len(roots), len(candidates), queued,
+    )
 
 
 async def trader_index_job(_: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5831,6 +5837,7 @@ def main() -> None:
             liquidity_rest_discovery_job, interval=liquidity_rest.INTERVAL,
             first=liquidity_rest.LAG + 15, name="woody_liquidity_rest_discovery",
             data=(liquidity_mode, int(time.time()) + 1),
+            job_kwargs={"coalesce": True, "max_instances": 1},
         )
     elif liquidity_mode != "off":
         logger.warning("Unrecognized WOODY LP REST discovery setting; feature disabled")

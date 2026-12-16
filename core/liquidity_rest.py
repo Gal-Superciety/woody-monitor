@@ -9,6 +9,8 @@ MAX_PAGES = 3
 WINDOW = 300
 LAG = 90
 INTERVAL = 60
+MAX_ENQUEUE = 8
+PENDING_LIMIT = 64
 ROOT = re.compile(r"[0-9a-f]{64}")
 FUNCTIONS = {"addliquidity", "removeliquidity"}
 
