@@ -38,7 +38,10 @@ def test_morning_market_report_uses_labeled_live_and_24h_inputs():
          patch.object(m, "build_public_liquidity", return_value={
              "totalUsd": 1500, "estimatedPoolCount": 2, "pools": []}):
         report = m.build_morning_market_report_text()
+        manual = m.build_morning_market_report_text(on_demand=True)
 
+    assert manual.startswith("📊 *WOODY Market Brief*")
+    assert "BTC price change, 24h: *+1.10%*" in manual
     assert "WOODY Morning Market Brief" in report
     assert "Reference price: *$0.0000030000*" in report
     assert "Bot-observed swaps, 24h: *3* · buys 2 / sells 1" in report
@@ -166,3 +169,141 @@ def test_lp_leaderboard_public_messages_are_english():
     assert "Lichiditate" not in report
     assert "Pool-uri" not in report
     assert "parțială" not in report
+
+
+def _marketbrief_update(chat_id=-1001234567890, chat_type="supergroup", user_id=42,
+                        sender_chat=None, edited=False):
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=SimpleNamespace(id=user_id),
+        effective_message=SimpleNamespace(sender_chat=sender_chat),
+        edited_message=object() if edited else None,
+    )
+
+
+def test_manual_brief_rejects_non_owner_wrong_chat_private_anonymous_edits_and_args(monkeypatch):
+    sender = AsyncMock()
+    build = Mock()
+    monkeypatch.setattr(m, "ENABLE_MORNING_BRIEF", True)
+    monkeypatch.setattr(m, "MORNING_BRIEF_CHAT_ID", "-1001234567890")
+    monkeypatch.setattr(m, "ADMIN_TELEGRAM_ID", "42")
+    monkeypatch.setattr(m, "build_morning_market_report_text", build)
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=sender), bot_data={}, args=[])
+    for update in (
+        _marketbrief_update(user_id=56),
+        _marketbrief_update(chat_id=-1002222222222),
+        _marketbrief_update(chat_id=42, chat_type="private"),
+        _marketbrief_update(sender_chat=object()),
+        _marketbrief_update(edited=True),
+    ):
+        asyncio.run(m.market_brief_command(update, context))
+    context.args = ["-1002222222222"]
+    asyncio.run(m.market_brief_command(_marketbrief_update(), context))
+    context.args = []
+    monkeypatch.setattr(m, "ENABLE_MORNING_BRIEF", False)
+    asyncio.run(m.market_brief_command(_marketbrief_update(), context))
+    build.assert_not_called()
+    sender.assert_not_awaited()
+
+
+def test_manual_brief_cooldown_deduplicates_and_does_not_change_schedule(monkeypatch):
+    sender = AsyncMock()
+    build = Mock(return_value="Market report")
+    moment = [1000]
+    monkeypatch.setattr(m.time, "monotonic", lambda: moment[0])
+    monkeypatch.setattr(m, "ENABLE_MORNING_BRIEF", True)
+    monkeypatch.setattr(m, "MORNING_BRIEF_CHAT_ID", "-1001234567890")
+    monkeypatch.setattr(m, "ADMIN_TELEGRAM_ID", "42")
+    monkeypatch.setattr(m, "build_morning_market_report_text", build)
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=sender), bot_data={}, args=[])
+    update = _marketbrief_update()
+
+    async def run():
+        await asyncio.gather(m.market_brief_command(update, context),
+                             m.market_brief_command(update, context))
+        assert sender.await_count == 1
+        build.assert_called_once_with(on_demand=True)
+        moment[0] += 299
+        await m.market_brief_command(update, context)
+        assert sender.await_count == 1
+        await m.morning_market_brief_job(context)
+        assert sender.await_count == 2  # 09:00 unaffected by the manual cooldown
+        build.assert_called_with()
+        moment[0] += 1
+        await m.market_brief_command(update, context)
+        assert sender.await_count == 3
+
+    asyncio.run(run())
+    assert sender.await_args.kwargs == {
+        "chat_id": "-1001234567890", "text": "Market report",
+        "parse_mode": m.ParseMode.MARKDOWN, "disable_web_page_preview": True,
+    }
+
+
+def test_manual_brief_is_registered_and_telegram_command_routes_to_the_group(monkeypatch):
+    from telegram import User
+    from telegram.ext import ExtBot
+
+    for proxy in ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.delenv(proxy, raising=False)
+        monkeypatch.delenv(proxy.lower(), raising=False)
+
+    sender = AsyncMock()
+    monkeypatch.setattr(ExtBot, "send_message", sender)
+    monkeypatch.setattr(m, "TOKEN", "123456:test-token")
+    monkeypatch.setattr(m, "USE_WEBHOOKS", False)
+    monkeypatch.setattr(m, "validate_runtime_config", Mock())
+    monkeypatch.setattr(m, "load_runtime_state", Mock())
+    monkeypatch.setattr(m, "ENABLE_MORNING_BRIEF", True)
+    monkeypatch.setattr(m, "MORNING_BRIEF_CHAT_ID", "-1001234567890")
+    monkeypatch.setattr(m, "ADMIN_TELEGRAM_ID", "42")
+    monkeypatch.setattr(m, "build_morning_market_report_text", Mock(return_value="Complete report"))
+
+    def run_without_network(application, **kwargs):
+        object.__setattr__(application.bot, "_bot_user",
+                           User(123456, "Monitor", True, username="TestWoodyBot"))
+        application._initialized = True
+        update = m.Update.de_json({
+            "update_id": 25,
+            "message": {
+                "message_id": 12,
+                "date": 1797548400,
+                "chat": {"id": -1001234567890, "type": "supergroup", "title": "Test group"},
+                "from": {"id": 42, "first_name": "Owner", "is_bot": False},
+                "text": "/marketbrief@TestWoodyBot",
+                "entities": [{"type": "bot_command", "offset": 0, "length": len("/marketbrief@TestWoodyBot")}],
+            },
+        }, application.bot)
+
+        async def route():
+            # Drain tasks without running any startup hooks, jobs, or Telegram network calls.
+            application._running = True
+            try:
+                await application.process_update(update)
+                await asyncio.gather(*[task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
+            finally:
+                application._running = False
+
+        asyncio.run(route())
+
+    monkeypatch.setattr(m.Application, "run_polling", run_without_network)
+    m.main()
+    sender.assert_awaited_once()
+    assert sender.await_args.kwargs["text"] == "Complete report"
+    assert sender.await_args.kwargs["chat_id"] == "-1001234567890"
+
+
+def test_manual_brief_keeps_cooldown_on_uncertain_send(monkeypatch, caplog):
+    sender = AsyncMock(side_effect=RuntimeError("test transport error"))
+    monkeypatch.setattr(m, "ENABLE_MORNING_BRIEF", True)
+    monkeypatch.setattr(m, "MORNING_BRIEF_CHAT_ID", "-1001234567890")
+    monkeypatch.setattr(m, "ADMIN_TELEGRAM_ID", "42")
+    monkeypatch.setattr(m, "build_morning_market_report_text", Mock(return_value="Complete report"))
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=sender), bot_data={}, args=[])
+    update = _marketbrief_update()
+    asyncio.run(m.market_brief_command(update, context))
+    asyncio.run(m.market_brief_command(update, context))
+    sender.assert_awaited_once()
+    assert "MARKET_BRIEF_MANUAL_FAILED" in caplog.text
+    assert "MARKET_BRIEF_MANUAL_SENT" not in caplog.text
+    assert "market_brief_manual_in_flight" not in context.bot_data
