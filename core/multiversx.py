@@ -1091,7 +1091,7 @@ def _market_change_direction(value: Any) -> str:
     return "mostly flat"
 
 
-def build_morning_market_report_text() -> str:
+def build_morning_market_report_text(*, on_demand: bool = False) -> str:
     """Build a source-labeled daily overview from live prices and observed data."""
     local_now = datetime.now(ZoneInfo(MORNING_BRIEF_TIMEZONE))
     market_prices = get_json(COINGECKO_DAILY_MARKET_API)
@@ -1152,7 +1152,7 @@ def build_morning_market_report_text() -> str:
         market_readout = "Broad-market change data was unavailable."
 
     lines = [
-        "🌅 *WOODY Morning Market Brief*",
+        "📊 *WOODY Market Brief*" if on_demand else "🌅 *WOODY Morning Market Brief*",
         f"{local_now.strftime('%A, %d %B %Y · %H:%M %Z')}",
         "",
         "🪶 *WOODY · MultiversX*",
@@ -5586,6 +5586,44 @@ async def community_welcome_handler(update: Update, context: ContextTypes.DEFAUL
     )
 
 
+MARKET_BRIEF_MANUAL_COOLDOWN = 300
+
+
+async def market_brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
+    if (not ENABLE_MORNING_BRIEF or not MORNING_BRIEF_CHAT_ID
+            or chat is None or chat.type not in {"group", "supergroup"}
+            or str(chat.id) != MORNING_BRIEF_CHAT_ID
+            or user is None or not is_admin_user(user.id)
+            or update.effective_message is None
+            or update.effective_message.sender_chat is not None
+            or update.edited_message is not None
+            or context.args):
+        return
+
+    # Reserve the slot before yielding; duplicate updates cannot post twice.
+    state = context.bot_data
+    now = time.monotonic()
+    if state.get("market_brief_manual_in_flight") or now < state.get("market_brief_manual_next", 0):
+        return
+    state["market_brief_manual_in_flight"] = True
+    state["market_brief_manual_next"] = now + MARKET_BRIEF_MANUAL_COOLDOWN
+    try:
+        report = await asyncio.to_thread(build_morning_market_report_text, on_demand=True)
+        await context.bot.send_message(
+            chat_id=MORNING_BRIEF_CHAT_ID,
+            text=report,
+            parse_mode=ParseMode.MARKDOWN,
+            disable_web_page_preview=True,
+        )
+        logger.info("MARKET_BRIEF_MANUAL_SENT")
+    except Exception:
+        logger.exception("MARKET_BRIEF_MANUAL_FAILED")
+    finally:
+        state.pop("market_brief_manual_in_flight", None)
+
+
 async def morning_market_brief_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not ENABLE_MORNING_BRIEF or not MORNING_BRIEF_CHAT_ID:
         logger.info("MORNING_MARKET_BRIEF_SKIPPED | disabled or group chat ID missing")
@@ -5808,6 +5846,9 @@ def main() -> None:
     app.add_handler(CommandHandler("chart", chart_command))
     app.add_handler(CommandHandler("buy", buy_command))
     app.add_handler(CommandHandler("summary", summary_command))
+    app.add_handler(CommandHandler("marketbrief", market_brief_command, block=False))
+    logger.info("MARKET_BRIEF_MANUAL_REGISTERED | configured=%s",
+                bool(ENABLE_MORNING_BRIEF and MORNING_BRIEF_CHAT_ID and ADMIN_TELEGRAM_ID))
     app.add_handler(CommandHandler("analysis", analysis_command))
     app.add_handler(CommandHandler("pulse", pulse_command))
     app.add_handler(CommandHandler("risk", risk_command))

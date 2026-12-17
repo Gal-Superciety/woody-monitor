@@ -141,6 +141,10 @@ Toate variabilele cunoscute sunt listate în `.env.example`. Cele mai importante
 | `PUBLIC_STATUS_FILE`, `PUBLIC_STATUS_INTERVAL`, `PUBLIC_STATUS_HOST`, `PUBLIC_STATUS_PORT`, `PORT` | Configurarea statusului public HTTP/JSON; `PORT` este util pe platforme PaaS, iar `PUBLIC_STATUS_PORT` are prioritate. Actualizare implicită la 30 s, plafonată la 30 s pentru a limita pauza între actualizări lente. Datele expiră la 120 s. |
 | `WOODY_APP_URL` | Destinația redirectului de la domeniul tehnic Railway către Command Center public. |
 
+## Raportul de piață
+
+Pe lângă raportul zilnic, adminul configurat poate folosi `/marketbrief` direct în grupul raportului pentru o ediție la cerere. Comanda nu publică în alte conversații, este limitată la o rulare la cinci minute și nu schimbă programarea zilnică. `/summary` rămâne rezumatul WOODY.
+
 ## Alerte și în grupul de Telegram (nu doar privat)
 
 Botul suportă trimiterea alertelor în **două destinații în paralel**: chat privat și grup.
