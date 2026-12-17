@@ -5655,6 +5655,40 @@ async def dashboard_status_job(_: ContextTypes.DEFAULT_TYPE) -> None:
         logger.warning("Failed to update dashboard JSON after %.2fs: %s", time.monotonic() - started, e)
 
 
+async def liquidity_rest_discovery_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    from core import liquidity_rest
+
+    mode, started = context.job.data
+    if mode not in {"shadow", "live"}:
+        return
+    start, end = liquidity_rest.bounds(int(time.time()), started)
+    if start >= end:
+        return
+
+    def page(first, last, offset):
+        return get_json(f"{MVX_API}/transfers", params={
+            "token": WOODY, "after": first - 1, "before": last, "order": "asc",
+            "from": offset, "size": liquidity_rest.PAGE,
+            "fields": "timestamp,originalTxHash,txHash,function",
+        })
+
+    roots = await asyncio.to_thread(liquidity_rest.scan, page, start, end)
+    if roots is None:
+        logger.warning("WOODY LP REST discovery incomplete | mode=%s", mode)
+        return
+    candidates = liquidity_rest.missing(roots, ROOT_PENDING, ROOT_PROCESSED, ROOT_IN_PROGRESS)
+    queued = 0
+    if mode == "live" and int(time.time()) - (end + liquidity_rest.LAG) < liquidity_rest.INTERVAL:
+        available = max(0, liquidity_rest.PENDING_LIMIT - len(ROOT_PENDING))
+        for root in candidates[:min(available, liquidity_rest.MAX_ENQUEUE)]:
+            add_root(root)
+            queued += 1
+    logger.info(
+        "WOODY LP REST discovery | mode=%s lp_roots=%d missing=%d queued=%d",
+        mode, len(roots), len(candidates), queued,
+    )
+
+
 async def trader_index_job(_: ContextTypes.DEFAULT_TYPE) -> None:
     from core import trader_board
 
@@ -5798,6 +5832,18 @@ def main() -> None:
     if app.job_queue is None:
         raise RuntimeError("JobQueue missing. Install python-telegram-bot[job-queue].")
 
+    # A fresh process fences off earlier transactions, including its partial start second.
+    liquidity_mode = os.getenv("WOODY_LP_REST_DISCOVERY", "off").strip().lower()
+    if liquidity_mode in {"shadow", "live"}:
+        from core import liquidity_rest
+        app.job_queue.run_repeating(
+            liquidity_rest_discovery_job, interval=liquidity_rest.INTERVAL,
+            first=liquidity_rest.LAG + 15, name="woody_liquidity_rest_discovery",
+            data=(liquidity_mode, int(time.time()) + 1),
+            job_kwargs={"coalesce": True, "max_instances": 1},
+        )
+    elif liquidity_mode != "off":
+        logger.warning("Unrecognized WOODY LP REST discovery setting; feature disabled")
     app.job_queue.run_repeating(trader_index_job, interval=60, first=40, name="woody_trader_index")
     register_morning_market_brief(app.job_queue)
     app.job_queue.run_repeating(check_holders, interval=CHECK_HOLDERS_INTERVAL, first=20)
