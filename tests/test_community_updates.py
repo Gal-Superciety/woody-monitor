@@ -3,13 +3,13 @@ import os
 import sys
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.community_updates import build_brief, enabled, is_target, welcome_text
+from core.community_updates import build_brief, enabled, is_target, register, welcome_text
 
 
 class FakeChat:
@@ -48,6 +48,25 @@ class CommunityTests(unittest.TestCase):
         self.assertIn("342", text)
         self.assertIn("1,157.00", text)
         self.assertIn("4.0400", text)
+
+    def test_only_the_full_brief_is_scheduled_when_enabled(self):
+        from core import multiversx as m
+
+        app = Mock()
+        with patch.dict(os.environ, {"ENABLE_MORNING_BRIEF": "true", "TELEGRAM_GROUP_CHAT_ID": "-100123"}), \
+             patch.object(m, "ENABLE_MORNING_BRIEF", True), \
+             patch.object(m, "MORNING_BRIEF_CHAT_ID", "-100123"):
+            register(app)
+            app.job_queue.run_daily.assert_not_called()
+            self.assertTrue(m.register_morning_market_brief(app.job_queue))
+
+        app.job_queue.run_daily.assert_called_once()
+        job = app.job_queue.run_daily.call_args
+        self.assertIs(job.args[0], m.morning_market_brief_job)
+        self.assertEqual(job.kwargs["name"], "morning_market_brief")
+        commands = {command for call in app.add_handler.call_args_list
+                    for command in getattr(call.args[0], "commands", ())}
+        self.assertEqual(commands, {"welcome", "morning"})
 
     def test_dst_berlin(self):
         berlin = ZoneInfo("Europe/Berlin")

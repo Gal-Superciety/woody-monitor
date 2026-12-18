@@ -1,9 +1,9 @@
-"""Opt-in Telegram community welcome and 09:00 Berlin market briefing."""
+"""Opt-in Telegram community welcome and the manual /morning snapshot."""
 import asyncio
 import html
 import logging
 import os
-from datetime import datetime, time
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -109,24 +109,6 @@ async def make_brief():
     return await asyncio.to_thread(collect)
 
 
-async def morning_job(context: ContextTypes.DEFAULT_TYPE):
-    if not enabled("ENABLE_MORNING_BRIEF") or not target_chat():
-        return
-    from core import multiversx as m
-    date = datetime.now(BERLIN).date().isoformat()
-    state_file = "data/community_morning_brief.json"
-    state = m.read_json_file(state_file, {})
-    if state.get("last_sent_date") == date:
-        return
-    try:
-        message = await make_brief()
-        await context.bot.send_message(chat_id=target_chat(), text=message, disable_web_page_preview=True)
-        if not m.write_json_file(state_file, {"last_sent_date": date}):
-            log.error("Morning brief sent but deduplication state could not be saved")
-    except Exception:
-        log.exception("Morning brief failed; retry only on next scheduled run")
-
-
 async def morning_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_target(update.effective_chat):
         return
@@ -144,6 +126,4 @@ def register(app):
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_members))
     app.add_handler(CommandHandler("welcome", welcome_command))
     app.add_handler(CommandHandler("morning", morning_command))
-    if app.job_queue is None:
-        raise RuntimeError("JobQueue is required for morning briefing")
-    app.job_queue.run_daily(morning_job, time=time(hour=9, minute=0, tzinfo=BERLIN), name="woody_morning_berlin")
+    # Only core.multiversx schedules the daily 09:00 market brief.
