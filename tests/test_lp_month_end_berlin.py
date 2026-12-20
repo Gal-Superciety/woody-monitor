@@ -10,7 +10,7 @@ def valuation():
         "valuation_complete": True,
         "indicative_only": True,
         "reward_valuation_model": "woody_reserve_ratio_estimate_v1",
-        "pools": [{"status": "verified", "quote_price_confidence": "indicative"}],
+        "pools": [{"label": label, "lp_token_id": token, "status": "verified", "quote_price_confidence": "indicative"} for label, token in m.REWARD_LP_POOLS.items()],
         "holders": [{"wallet": "erd1wallet", "estimated_usd": 42.0}],
         "total_eligible_usd": 42.0,
     }

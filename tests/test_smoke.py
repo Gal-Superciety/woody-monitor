@@ -525,7 +525,7 @@ def test_lp_snapshots_text_lists_current_month_snapshots(monkeypatch) -> None:
 def test_lp_export_csv_contains_manual_reward_distribution(monkeypatch) -> None:
     monkeypatch.setattr(main, "current_month_key", lambda now=None: "2026-06")
     monkeypatch.setattr(main, "calculate_monthly_lp_rewards",
-                        lambda reward_pool_egld: {"valuation_complete": True, "rows": [
+                        lambda reward_pool_egld, month_key=None: {"valuation_complete": True, "rows": [
                             {"wallet": "erd1alice", "month_end_usd": 200,
                              "share_pct": 40, "reward_egld": 2},
                             {"wallet": "erd1bob", "month_end_usd": 300,
@@ -915,6 +915,6 @@ def test_bot_liquidity_uses_same_public_pool_valuation(monkeypatch) -> None:
 def _verified_usd_checkpoint(date, alice_usd, bob_usd):
     return {"date": date, "valuation_complete": True,
             "total_eligible_usd": alice_usd + bob_usd,
-            "pools": [{"status": "verified"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in main.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1alice", "estimated_usd": alice_usd},
                         {"wallet": "erd1bob", "estimated_usd": bob_usd}]}
