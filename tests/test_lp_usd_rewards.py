@@ -14,7 +14,7 @@ from core import multiversx as m
 
 
 def test_mixed_pool_lp_units_do_not_control_rewards():
-    snap = {"valuation_complete": True, "total_eligible_usd": 300.0, "pools": [{"status": "verified"}],
+    snap = {"valuation_complete": True, "total_eligible_usd": 300.0, "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [
                 {"wallet": "erd1a", "lp_amount": 1000000, "estimated_usd": 100},
                 {"wallet": "erd1b", "lp_amount": 1, "estimated_usd": 200},
@@ -37,7 +37,7 @@ def test_incomplete_snapshots_withhold_rewards():
 
 
 def test_monthly_rewards_use_only_the_final_snapshot():
-    base = {"valuation_complete": True, "pools": [{"status": "verified"}]}
+    base = {"valuation_complete": True, "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()]}
     snapshots = [
         dict(base, date="2026-09-01", total_eligible_usd=100,
              holders=[{"wallet": "erd1a", "estimated_usd": 100}]),
@@ -128,7 +128,7 @@ def test_global_usd_snapshot_persists_verified_data():
     fixed = datetime(2026, 10, 15, tzinfo=timezone.utc)
     valuation = {"valuation_complete": True, "holders": [
         {"wallet": "erd1a", "estimated_usd": 100}],
-        "total_eligible_usd": 100, "pools": [{"status": "verified"}]}
+        "total_eligible_usd": 100, "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()]}
     with patch.object(m, "datetime") as clock, \
          patch.object(m, "read_json_file", return_value={"snapshots": []}), \
          patch.object(m, "build_global_usd_valuation", return_value=valuation), \
@@ -142,14 +142,14 @@ def test_global_usd_snapshot_persists_verified_data():
 
 def test_usd_snapshot_rejects_mismatched_holder_totals():
     snap = {"valuation_complete": True, "total_eligible_usd": 100,
-            "pools": [{"status": "verified"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1a", "estimated_usd": 99}]}
     assert m.is_valid_global_usd_snapshot(snap) is False
 
 
 def test_usd_snapshot_rejects_duplicate_wallets():
     snap = {"valuation_complete": True, "total_eligible_usd": 100,
-            "pools": [{"status": "verified"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1a", "estimated_usd": 50},
                         {"wallet": "erd1a", "estimated_usd": 50}]}
     assert m.is_valid_global_usd_snapshot(snap) is False
@@ -157,7 +157,7 @@ def test_usd_snapshot_rejects_duplicate_wallets():
 
 def test_rewards_withheld_if_month_has_only_two_checkpoints():
     snap = {"valuation_complete": True, "total_eligible_usd": 100,
-            "pools": [{"status": "verified"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1a", "estimated_usd": 100}]}
     records = [dict(snap, date=date) for date in ("2026-09-01", "2026-09-15")]
     with patch.object(m, "get_month_lp_usd_snapshots", return_value=records), \
@@ -169,7 +169,7 @@ def test_rewards_withheld_if_month_has_only_two_checkpoints():
 
 def test_rewards_withheld_if_duplicate_checkpoint():
     snap = {"valuation_complete": True, "total_eligible_usd": 100,
-            "pools": [{"status": "verified"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1a", "estimated_usd": 100}]}
     records = [dict(snap, date=date) for date in
                ("2026-09-01", "2026-09-15", "2026-09-15", "2026-09-30")]
@@ -248,7 +248,7 @@ def test_off_schedule_manual_snapshot_cannot_become_reward_checkpoint():
     with patch.object(m, "read_json_file", return_value={"snapshots": []}), \
          patch.object(m, "build_global_usd_valuation", return_value={
              "valuation_complete": True, "total_eligible_usd": 10,
-             "pools": [{"status": "verified"}],
+             "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
              "holders": [{"wallet": "erd1wallet", "estimated_usd": 10}]}), \
          patch.object(m, "write_json_file") as write:
         result = m.save_global_usd_snapshot(force=True, snapshot_time=now)
@@ -260,14 +260,14 @@ def test_indicative_snapshot_is_reward_eligible_only_with_estimate_model():
     snap = {"valuation_complete": True, "indicative_only": True,
             "reward_valuation_model": "woody_reserve_ratio_estimate_v1",
             "total_eligible_usd": 10,
-            "pools": [{"status": "verified", "quote_price_confidence": "indicative"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified", "quote_price_confidence": "indicative"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1wallet", "estimated_usd": 10}]}
     assert m.is_valid_global_usd_snapshot(snap) is True
 
 
 def test_indicative_pool_provenance_is_rejected_even_without_top_level_flag():
     snap = {"valuation_complete": True, "total_eligible_usd": 10,
-            "pools": [{"status": "verified", "quote_price_confidence": "indicative"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified", "quote_price_confidence": "indicative"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1wallet", "estimated_usd": 10}]}
     assert m.is_valid_global_usd_snapshot(snap) is False
 
@@ -367,7 +367,7 @@ def test_live_lp_leaderboard_never_invents_wallets_from_pool_estimates():
         {"label": "JEX WOODY/OLV", "status": "readable"}]}
     with patch.object(m, "build_live_lp_ownership", return_value=ownership), \
          patch.object(m, "build_global_usd_valuation", return_value={
-             "holders": [], "pools": [{"status": "verified"}]}):
+             "holders": [], "pools": [{"status":"verified"}]}):
         report = m.get_lp_leaderboard_text()
     assert "No wallets with readable LP positions" in report
     assert "JEX WOODY/OLV" not in report
@@ -483,7 +483,7 @@ def test_woody_one_public_quote_requires_exact_lp_pair():
 
 def test_duplicate_monthly_checkpoint_cannot_generate_rewards():
     base = {"valuation_complete": True, "total_eligible_usd": 100,
-            "pools": [{"status": "verified"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1a", "estimated_usd": 100}]}
     dates = ("2026-09-01", "2026-09-15", "2026-09-30", "2026-09-15")
     with patch.object(m, "get_month_lp_usd_snapshots",
@@ -497,7 +497,7 @@ def test_duplicate_monthly_checkpoint_cannot_generate_rewards():
 
 def test_off_schedule_snapshot_cannot_generate_rewards():
     base = {"valuation_complete": True, "total_eligible_usd": 100,
-            "pools": [{"status": "verified"}],
+            "pools": [{"label": label, "lp_token_id": token, "status": "verified"} for label, token in m.REWARD_LP_POOLS.items()],
             "holders": [{"wallet": "erd1a", "estimated_usd": 100}]}
     dates = ("2026-09-01", "2026-09-15", "2026-09-29")
     with patch.object(m, "get_month_lp_usd_snapshots",

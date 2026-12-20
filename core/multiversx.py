@@ -36,6 +36,7 @@ from telegram.ext import (
 
 from config import *
 from core.x_posts_reader import XOfficialPostsReader, post_media, post_url
+from core.lp_coverage import REWARD_LP_POOLS, reward_pool_coverage
 
 # =========================================================
 # LOGGING
@@ -93,6 +94,7 @@ WS_CONNECTED = False
 WS_STOP_EVENT: Optional[asyncio.Event] = None
 WS_TASK: Optional[asyncio.Task] = None
 PUBLIC_HTTP_THREAD: Optional[threading.Thread] = None
+LP_REWARD_SNAPSHOT_LOCK = threading.Lock()
 API_OK_COUNT = 0
 API_FAIL_COUNT = 0
 LAST_API_ERROR = "N/A"
@@ -2967,7 +2969,7 @@ def build_global_usd_valuation() -> Dict[str, Any]:
             entry = wallets.setdefault(wallet, {"wallet": wallet, "estimated_usd": 0.0, "pools": []})
             entry["estimated_usd"] += value
             entry["pools"].append({"pool": label, "estimated_usd": value})
-        pools.append({"label": label, "status": "verified", "pool_value_usd": pool_usd,
+        pools.append({"label": label, "status": "verified", "lp_token_id": result.get("lp_token_id"), "pool_value_usd": pool_usd,
                       "woody_reserve": woody_reserve, "woody_usd": woody_usd,
                       "quote_token": quote_token, "quote_reserve": quote_reserve,
                       "quote_usd": quote_usd, "quote_price_source": quote_price.get("source"),
@@ -2988,13 +2990,18 @@ def build_global_usd_valuation() -> Dict[str, Any]:
 
 def save_global_usd_snapshot(force: bool = False,
                              snapshot_time: Optional[datetime] = None) -> Dict[str, Any]:
-    """Persist only complete valuations; legacy LP snapshots stay untouched."""
+    """Serialize manual and scheduled saves in the existing worker."""
+    with LP_REWARD_SNAPSHOT_LOCK:
+        return _save_global_usd_snapshot(force, snapshot_time)
+
+
+def _save_global_usd_snapshot(force: bool, snapshot_time: Optional[datetime]) -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
     dt = snapshot_time or now
     if dt.tzinfo is None:
         return {"ok": False, "reason": "snapshot time must be timezone-aware UTC"}
     dt = dt.astimezone(timezone.utc)
-    if dt.date() != now.date():
+    if dt.astimezone(ZoneInfo("Europe/Berlin")).date() != now.astimezone(ZoneInfo("Europe/Berlin")).date():
         return {"ok": False, "reason": "historical or future snapshots cannot use live balances"}
     # All campaign checkpoints are based on Europe/Berlin calendar dates.
     # Otherwise a UTC timestamp after German midnight can be written into
@@ -3014,12 +3021,20 @@ def save_global_usd_snapshot(force: bool = False,
     store = read_json_file(path, {"snapshots": []})
     if not isinstance(store, dict) or not isinstance(store.get("snapshots"), list):
         return {"ok": False, "reason": "invalid USD snapshot store"}
-    if any(x.get("date") == date_key for x in store["snapshots"]):
+    same_day = [x for x in store["snapshots"] if isinstance(x, dict) and x.get("date") == date_key]
+    if same_day:
+        if len(same_day) != 1 or not is_valid_global_usd_snapshot(same_day[0]):
+            return {"ok": False, "reason": "existing checkpoint needs review; it was not overwritten",
+                    "date": date_key}
         return {"ok": True, "skipped": True, "date": date_key}
     data = build_global_usd_valuation()
-    if not is_valid_global_usd_snapshot(data):
+    covered = reward_pool_coverage(data.get("pools"), require_token_ids=True)
+    missing = sorted(REWARD_LP_POOLS.keys() - covered)
+    if missing or not is_valid_global_usd_snapshot(data):
         return {"ok": False, "reason": "some pool prices, LP holders or USD totals are unverified",
-                "pools": data.get("pools", [])}
+                "date": date_key, "missing_pools": missing, "pools": data.get("pools", [])}
+    if datetime.now(timezone.utc).astimezone(ZoneInfo("Europe/Berlin")).date() != berlin_dt.date():
+        return {"ok": False, "reason": "snapshot collection crossed Berlin midnight", "date": date_key}
     data["date"] = date_key
     data["scheduled_checkpoint"] = is_lp_snapshot_day(berlin_dt)
     if not data["scheduled_checkpoint"]:
@@ -3234,7 +3249,9 @@ def is_valid_global_usd_snapshot(snap: Dict[str, Any]) -> bool:
            or (p.get("quote_price_confidence") == "indicative" and not estimate_model)
            for p in pools):
         return False
-    if not any(isinstance(p, dict) and p.get("status") == "verified" for p in pools):
+    verified_labels = [p.get("label") for p in pools if p.get("status") == "verified"]
+    if (len(verified_labels) != len(REWARD_LP_POOLS)
+            or reward_pool_coverage(pools) != REWARD_LP_POOLS.keys()):
         return False
     seen = set()
     total = 0.0
@@ -3366,43 +3383,18 @@ def get_last_lp_reward_pool(month_key: Optional[str] = None) -> float:
 
 
 def get_lp_holders_text(limit: Optional[int] = None) -> str:
-    live = fetch_lp_holders()
-    if not live.get("ok"):
-        return f"💧 *WOODY/EGLD LP Holders*\n\nCould not load LP holders: {live.get('reason', 'unknown error')}"
-    all_holders = live.get("holders", [])
-    holders = all_holders[:limit] if limit else all_holders
-    pool_value = safe_float(live.get("pool_value_egld"))
-    egld_usd = get_egld_usd()
-    lines = [
-        "💧 *WOODY/EGLD LP Holders*",
-        "_xExchange LP token monitor_",
-        "",
-        f"Pool: `{XEXCHANGE_POOL_ADDRESS}`",
-        f"LP token: `{live.get('lp_token_id')}`",
-        f"Estimated pool value: *{fmt_egld(pool_value)}*",
-        f"≈ *{fmt_usd(pool_value * egld_usd)}*",
-        "",
-    ]
-    if not holders:
-        lines.append("No real-wallet LP holders found.")
-    for idx, holder in enumerate(holders, start=1):
-        value_egld = safe_float(holder.get("estimated_egld"))
-        share_pct = (value_egld / pool_value * 100) if pool_value > 0 else 0.0
-        lines.extend([
-            f"{rank_emoji(idx)} *Wallet*",
-            f"`{short_wallet(str(holder.get('wallet')))}`",
-            "",
-            "LP Tokens:",
-            f"*{fmt_lp(holder.get('lp_amount'))}*",
-            "",
-            "Pool Share:",
-            f"*{fmt_pct(share_pct)}*",
-            "",
-            "Estimated Value:",
-            f"*{fmt_egld(value_egld)}*",
-            f"≈ *{fmt_usd(value_egld * egld_usd)}*",
-            "",
-        ])
+    live = build_live_lp_ownership()
+    pools = live.get("pools", [])
+    readable = sum(p.get("status") == "readable" for p in pools)
+    lines = ["💧 *WOODY LP Holders*", f"Active pools read: *{readable}/{len(REWARD_LP_POOLS)}*", ""]
+    for pool in pools:
+        summary = (f"{pool.get('holder_count', 0)} wallets" if pool.get("status") == "readable"
+                   else "unavailable")
+        lines.append(f"• {pool.get('label')}: {summary}")
+    lines.extend(["", "_Direct eligible wallet balances by LP token. No reward allocation._"])
+    for row in live.get("holders", [])[:limit or 20]:
+        positions = [f"{p.get('pool')}: {fmt_lp(p.get('lp_amount'))}" for p in row.get("pools", [])]
+        lines.append(f"`{short_wallet(str(row.get('wallet')))}` — " + "; ".join(positions))
     return "\n".join(lines)
 
 
@@ -3531,6 +3523,8 @@ def get_lp_leaderboard_text() -> str:
         f"Pools priced: *{priced_pool_count}/{configured_count}*",
         "",
     ]
+    if priced_pool_count != configured_count or not all_ownership_readable:
+        lines.append("_Partial coverage: these standings are not eligible for rewards._")
     if not rows:
         lines.append("No wallets with readable LP positions right now.")
 
@@ -3618,8 +3612,11 @@ def get_lp_snapshots_text() -> str:
     if not snapshots:
         return "\n".join(lines + ["No eligible global USD snapshots saved yet."])
     for snap in snapshots:
-        lines.append(f"• {snap.get('date')}: {fmt_usd(snap.get('total_eligible_usd'))} "
-                     f"({len(snap.get('holders', []))} wallets)")
+        coverage = len(reward_pool_coverage(snap.get("pools")))
+        valid = is_valid_global_usd_snapshot(snap)
+        summary = (f"{fmt_usd(snap.get('total_eligible_usd'))} ({len(snap.get('holders', []))} wallets)"
+                   if valid else "incomplete / not eligible for rewards")
+        lines.append(f"• {snap.get('date')}: {coverage}/{len(REWARD_LP_POOLS)} pools · {summary}")
     return "\n".join(lines)
 
 
@@ -3645,8 +3642,8 @@ def get_lp_rewards_help_text() -> str:
     return "\n".join(lines)
 
 
-def get_lp_rewards_text(reward_pool_egld: float) -> str:
-    data = calculate_monthly_lp_rewards(reward_pool_egld)
+def get_lp_rewards_text(reward_pool_egld: float, month_key: Optional[str] = None) -> str:
+    data = calculate_monthly_lp_rewards(reward_pool_egld, month_key)
     if not data.get("valuation_complete") or not data.get("rows"):
         return "⚠️ *LP Rewards*\n\nEligible monthly LP snapshots are missing or incomplete. No reward allocations available."
     lines = ["🎁 *WOODY LP Rewards — Monthly estimated USD-weighted*",
@@ -3661,9 +3658,13 @@ def get_lp_rewards_text(reward_pool_egld: float) -> str:
     return "\n".join(lines)
 
 
-def build_lp_export_csv(reward_pool_egld: Optional[float] = None) -> Tuple[bytes, str]:
-    pool = get_last_lp_reward_pool() if reward_pool_egld is None else safe_float(reward_pool_egld)
-    data = calculate_monthly_lp_rewards(pool)
+def build_lp_export_csv(reward_pool_egld: Optional[float] = None,
+                        month_key: Optional[str] = None) -> Tuple[bytes, str]:
+    key = month_key or current_month_key()
+    pool = get_last_lp_reward_pool(key) if reward_pool_egld is None else safe_float(reward_pool_egld)
+    if not math.isfinite(pool) or pool <= 0:
+        raise ValueError("Provide a positive EGLD budget: /lp_export YYYY-MM EGLD")
+    data = calculate_monthly_lp_rewards(pool, key)
     if not data.get("valuation_complete") or not data.get("rows"):
         raise ValueError("Eligible monthly LP snapshots are missing or incomplete; reward export withheld")
     output = StringIO()
@@ -3674,7 +3675,7 @@ def build_lp_export_csv(reward_pool_egld: Optional[float] = None) -> Tuple[bytes
                          f"{safe_float(row.get('month_end_usd')):.8f}",
                          f"{safe_float(row.get('share_pct')):.8f}",
                          f"{safe_float(row.get('reward_egld')):.18f}"])
-    return output.getvalue().encode("utf-8"), f"woody_lp_rewards_{current_month_key()}.csv"
+    return output.getvalue().encode("utf-8"), f"woody_lp_rewards_{key}.csv"
 
 
 def get_pools_text(title: str = "📦 *WOODY Pools*") -> str:
@@ -4066,6 +4067,13 @@ def detect_pool_dex(tx: dict) -> str:
             return label
 
     return "Unknown"
+
+
+def liquidity_pair_from_lp_flows(flows: Dict[str, float]) -> Optional[str]:
+    """Only assert a specific pair when its exact LP token reached/left the wallet."""
+    candidates = [label for label, token in REWARD_LP_POOLS.items()
+                  if safe_float(flows.get(token)) > 0]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def is_lp_token(token: str) -> bool:
@@ -4631,6 +4639,8 @@ def classify_tx(tx: dict) -> Optional[Dict[str, Any]]:
             "quote_token": quote_token,
             "quote_amount": quote_amount,
             "dex": dex,
+            "liquidity_pair": liquidity_pair_from_lp_flows(
+                received if liquidity_type == "LIQUIDITY_ADDED" else sent),
             "root_hash": root_hash,
         }
         logger.info(
@@ -4831,7 +4841,7 @@ def build_message(parsed: Dict[str, Any]) -> str:
             f"{choose_title(parsed)}\n\n"
             f"💱 *Quote:* `{safe_float(parsed.get('quote_amount', parsed.get('egld_amount', 0.0))):,.6f} {symbol(parsed.get('quote_token') or 'EGLD')}`\n"
             f"🪶 *WOODY:* `{safe_float(parsed.get('woody_amount', 0.0)):,.4f}`\n"
-            f"🏦 *Pool:* `{parsed.get('dex', 'Unknown')}`\n"
+            f"🏦 *Pool:* `{parsed.get('liquidity_pair') or parsed.get('dex', 'Unknown')}`\n"
             f"👤 *Wallet:* `{short_wallet(parsed.get('wallet', ''))}`\n"
             f"🔗 [Open in Explorer]({explorer})"
         )
@@ -5336,27 +5346,41 @@ async def lp_snapshot_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text(f"⚠️ LP snapshot could not be saved: {result.get('reason', 'unknown error')}")
         return
 
-    await update.message.reply_text(f"📸 Global USD snapshot saved: {fmt_usd(result.get('snapshot', {}).get('total_eligible_usd'))}")
+    if result.get("skipped"):
+        await update.message.reply_text(f"📸 Snapshot already saved for {result.get('date')}.")
+        return
+    await update.message.reply_text(
+        f"📸 Global USD snapshot saved: {len(REWARD_LP_POOLS)}/{len(REWARD_LP_POOLS)} pools · "
+        f"{fmt_usd(result.get('snapshot', {}).get('total_eligible_usd'))}"
+    )
 
 
 async def lp_rewards_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
-    if not context.args:
-        await update.message.reply_text("Usage: /lp_rewards 5")
+    args = context.args or []
+    month_key = str(args[1]) if len(args) == 2 else None
+    if not args or len(args) > 2 or (month_key and not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month_key)):
+        await update.message.reply_text("Usage: /lp_rewards EGLD [YYYY-MM]")
         return
-    reward_pool = safe_float(str(context.args[0]).replace(",", "."))
-    if reward_pool <= 0:
+    reward_pool = safe_float(str(args[0]).replace(",", "."))
+    if not math.isfinite(reward_pool) or reward_pool <= 0:
         await update.message.reply_text("Please provide a positive EGLD amount, for example: /lp_rewards 5")
         return
-    await reply_markdown_chunks(update, await asyncio.to_thread(get_lp_rewards_text, reward_pool))
+    await reply_markdown_chunks(update, await asyncio.to_thread(get_lp_rewards_text, reward_pool, month_key))
 
 
 async def lp_export_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
+    args = context.args or []
+    month_key = str(args[0]) if args else None
+    if len(args) > 2 or (month_key and not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month_key)):
+        await update.message.reply_text("Usage: /lp_export [YYYY-MM] [EGLD]")
+        return
+    amount = safe_float(str(args[1]).replace(",", ".")) if len(args) == 2 else None
     try:
-        content, filename = await asyncio.to_thread(build_lp_export_csv)
+        content, filename = await asyncio.to_thread(build_lp_export_csv, amount, month_key)
     except ValueError as exc:
         await update.message.reply_text(f"⚠️ {exc}")
         return
@@ -5727,7 +5751,13 @@ async def lp_snapshot_job(_: ContextTypes.DEFAULT_TYPE) -> None:
         result = await asyncio.to_thread(save_global_usd_snapshot)
         if result.get("ok") and not result.get("skipped"):
             snapshot = result.get("snapshot", {})
-            logger.info("LP snapshot job saved %s holders=%s", snapshot.get("date"), len(snapshot.get("holders", [])))
+            logger.info("LP snapshot job saved %s holders=%s pools=%s/%s", snapshot.get("date"),
+                        len(snapshot.get("holders", [])), len(reward_pool_coverage(snapshot.get("pools"))),
+                        len(REWARD_LP_POOLS))
+        elif not result.get("ok") and result.get("date"):
+            logger.warning("LP snapshot blocked | date=%s reason=%s missing_pools=%s",
+                           result.get("date"), result.get("reason"),
+                           ", ".join(result.get("missing_pools", [])) or "none identified")
     except Exception as e:
         logger.warning("Failed to save LP snapshot: %s", e)
 
@@ -5753,6 +5783,15 @@ def log_startup_settings() -> None:
         "watched_pool_contracts": len(WATCHED_POOLS),
     }
     logger.info("Startup settings loaded | %s", json.dumps(safe_settings, sort_keys=True))
+    active_lp_pools = [p for p in LP_POOLS if p.get("status") == "active"]
+    subscribed_lp_ids = {_pool_label(p): p.get("lp_token") for p in active_lp_pools
+                         if p.get("pair_address") in list(WATCHED_POOLS)[:9]}
+    logger.info("LP reward pool coverage | configured=%s/%s ws_configured=%s/%s",
+                len({label for p in active_lp_pools if (label := _pool_label(p)) in REWARD_LP_POOLS
+                     and p.get("lp_token") == REWARD_LP_POOLS[label]}), len(REWARD_LP_POOLS),
+                sum(subscribed_lp_ids.get(label) == token
+                    for label, token in REWARD_LP_POOLS.items()), len(REWARD_LP_POOLS))
+
 
 
 # =========================================================

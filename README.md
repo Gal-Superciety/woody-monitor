@@ -205,21 +205,20 @@ Adminul vede meniul complet, cu toate butoanele existente.
 ### Privat non-admin (`private` + alt `user_id`)
 Utilizatorii non-admin văd meniul public simplificat.
 
-## Monitorizare LP holders WOODY/EGLD xExchange
+## Monitorizarea celor șase pool-uri LP WOODY
 
-Botul poate monitoriza holderii LP pentru pool-ul WOODY/EGLD de pe xExchange:
+- OneDex: WOODY/WEGLD, WOODY/BOBER, WOODY/ONE.
+- xExchange: WOODY/EGLD, WOODY/USDC, WOODY/MEX.
 
-```text
-erd1qqqqqqqqqqqqqpgqvmgnk26tfvz6sj5yasw7p6yfvqpv628d2jpsnvmeaz
-```
+Cele trei perechi OneDex împart același contract, dar sunt citite separat după tokenul LP. Pool-urile JEX retrase rămân excluse. Botul citește soldurile LP eligibile din portofele; pozițiile deținute în contracte de staking/farm nu sunt atribuite automat utilizatorilor. Nu se însumează unități din tokenuri LP diferite.
 
 ### Comenzi Telegram
-- `/lp_holders` — afișează holderii LP, cantitatea de LP deținută și valoarea estimată în EGLD.
+- `/lp_holders` — afișează acoperirea celor șase pool-uri și soldurile eligibile separat, pe token LP.
 - `/lp_leaderboard` — afișează clasamentul live până la finalizarea campaniei, apoi clasamentul salvat la finalul lunii; poți cere și o lună anume, de exemplu `/lp_leaderboard 2026-11`.
 - `/traders 14d` — top 5 din perioada curentă; `previous` selectează perioada precedentă. Adminul poate adăuga `review` în privat pentru semnalarea a cel puțin trei perechi de swapuri opuse, cu volume comparabile, la cel mult 5 minute. Semnalarea nu schimbă clasamentul sau eligibilitatea.
 - `/lp_snapshots` — listează snapshot-urile salvate pentru luna curentă și programul automat de snapshot.
-- `/lp_rewards X` — calculează distribuția pentru un fond lunar de `X` EGLD folosind doar valoarea USD/USDT-echivalentă din snapshot-ul final al lunii. Snapshot-urile din 1 și 15 sunt păstrate pentru monitorizare. Nu trimite EGLD automat. Exemplu: `/lp_rewards 5`.
-- `/lp_export` — generează CSV cu valoarea de la finalul lunii pentru fiecare wallet, procentul din total și recompensa calculată în EGLD.
+- `/lp_rewards X` — calculează distribuția pentru un fond lunar de `X` EGLD folosind doar valoarea USD/USDT-echivalentă din snapshot-ul final al lunii. Snapshot-urile din 1 și 15 sunt păstrate pentru monitorizare. Nu trimite EGLD automat. Exemplu pentru o lună închisă: `/lp_rewards 5 2026-12`.
+- `/lp_export` — generează CSV cu valoarea de la finalul lunii pentru fiecare wallet, procentul din total și recompensa calculată în EGLD; de exemplu `/lp_export 2026-12 5`.
 
 ### Snapshot-uri automate
 Botul salvează snapshot-uri automat în `data/lp_usd_snapshots.json` pe:
@@ -227,7 +226,7 @@ Botul salvează snapshot-uri automat în `data/lp_usd_snapshots.json` pe:
 - data de 15 a lunii;
 - ultima zi a lunii.
 
-Campania inițială începe la 15 noiembrie 2026, deci pentru noiembrie sunt necesare snapshot-urile din 15 și ultima zi; lunile următoare folosesc toate checkpoint-urile programate. **Snapshot-ul final al lunii se face după ora 23:00 Europe/Berlin (cu o încercare suplimentară la 23:45), nu în prima oră a ultimei zile.** Datele calendaristice sunt evaluate în fusul orar Germania, inclusiv la schimbarea orei. Fiecare snapshot include wallet-urile și valoarea estimată în USD. Pentru recompense, numai snapshot-ul final al lunii stabilește proporțiile, iar botul pregătește un raport/CSV fără să trimită automat tokeni sau EGLD. Startul se poate schimba cu `LP_REWARD_CAMPAIGN_START_DATE`.
+Campania inițială începe la 15 noiembrie 2026, deci pentru noiembrie sunt necesare snapshot-urile din 15 și ultima zi; lunile următoare folosesc toate checkpoint-urile programate. **Snapshot-ul final al lunii se face după ora 23:00 Europe/Berlin (cu o încercare suplimentară la 23:45), nu în prima oră a ultimei zile.** Datele calendaristice sunt evaluate în fusul orar Germania, inclusiv la schimbarea orei. Fiecare checkpoint nou trebuie să aibă șase pool-uri verificate, fiecare cu identificatorul său LP; un checkpoint incomplet nu se salvează și nu este folosit la premii. Fiecare snapshot include wallet-urile și valoarea estimată în USD. Pentru recompense, numai snapshot-ul final al lunii stabilește proporțiile, iar botul pregătește un raport/CSV fără să trimită automat tokeni sau EGLD. Startul se poate schimba cu `LP_REWARD_CAMPAIGN_START_DATE`.
 
 ### Configurare opțională
 ```env
