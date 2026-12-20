@@ -96,6 +96,9 @@ WS_TASK: Optional[asyncio.Task] = None
 PUBLIC_HTTP_THREAD: Optional[threading.Thread] = None
 LP_REWARD_SNAPSHOT_LOCK = threading.Lock()
 LP_DAILY_SNAPSHOT_FILE = "data/lp_daily_usd_snapshots.json"
+LP_CHRISTMAS_FINAL_FILE = "data/lp_christmas_2026_final.json"
+LP_CHRISTMAS_CUTOFF = datetime(2026, 12, 25, 19, 0, tzinfo=timezone.utc)
+LP_CHRISTMAS_START_GRACE = 120
 API_OK_COUNT = 0
 API_FAIL_COUNT = 0
 LAST_API_ERROR = "N/A"
@@ -3119,6 +3122,59 @@ def get_daily_lp_snapshots_text() -> str:
     return "\n".join(lines)
 
 
+def _load_christmas_final() -> Optional[Dict[str, Any]]:
+    try:
+        with open(data_path(LP_CHRISTMAS_FINAL_FILE), encoding="utf-8") as file:
+            item = json.load(file)
+    except FileNotFoundError:
+        return None
+    if (not isinstance(item, dict) or item.get("snapshot_kind") != "christmas_final_tracking"
+            or item.get("scheduled_for_utc") != LP_CHRISTMAS_CUTOFF.isoformat()
+            or reward_pool_coverage(item.get("pools"), require_token_ids=True) != REWARD_LP_POOLS.keys()
+            or not is_valid_global_usd_snapshot(item)):
+        raise ValueError("invalid Christmas LP snapshot")
+    return item
+
+
+def save_christmas_lp_final() -> Dict[str, Any]:
+    """Take a distinct read-only on-chain observation; do not resample later."""
+    with LP_REWARD_SNAPSHOT_LOCK:
+        started = datetime.now(timezone.utc)
+        try:
+            if _load_christmas_final() is not None:
+                return {"ok": True, "skipped": True}
+        except (OSError, ValueError):
+            return {"ok": False, "reason": "Christmas snapshot file needs review"}
+        delay = (started - LP_CHRISTMAS_CUTOFF).total_seconds()
+        if not 0 <= delay <= LP_CHRISTMAS_START_GRACE:
+            return {"ok": False, "reason": "outside Christmas cutoff window"}
+        data = build_global_usd_valuation()
+        matched = reward_pool_coverage(data.get("pools"), require_token_ids=True)
+        if matched != REWARD_LP_POOLS.keys() or not is_valid_global_usd_snapshot(data):
+            return {"ok": False, "reason": "Christmas snapshot requires all six verified pools",
+                    "missing_pools": sorted(REWARD_LP_POOLS.keys() - matched)}
+        entry = {**data, "date": "2026-12-25", "snapshot_kind": "christmas_final_tracking",
+                 "scheduled_checkpoint": False, "scheduled_for_utc": LP_CHRISTMAS_CUTOFF.isoformat(),
+                 "capture_started_at_utc": started.isoformat(),
+                 "capture_completed_at_utc": datetime.now(timezone.utc).isoformat()}
+        if not write_json_file(LP_CHRISTMAS_FINAL_FILE, entry):
+            return {"ok": False, "reason": "persistent Christmas LP snapshot write failed"}
+        return {"ok": True, "snapshot": entry}
+
+
+def get_christmas_lp_final_text() -> str:
+    title = "🎄 *WOODY Christmas LP Snapshot*"
+    try:
+        snapshot = _load_christmas_final()
+    except (OSError, ValueError):
+        return f"{title}\nSnapshot unavailable for review."
+    if snapshot is None:
+        return f"{title}\nNo verified final snapshot saved. Scheduled: 25 Dec 19:00 UTC."
+    return (f"{title}\nFinal observation: 25 Dec 19:00 UTC · 6/6 pools.\n"
+            f"Eligible LP value before campaign exclusions: {fmt_usd(snapshot.get('total_eligible_usd'))}.\n"
+            "This is a liquidity observation, not a reward or payout list.")
+
+
 def format_snapshot_report(snapshot: Optional[Dict[str, Any]] = None, limit: int = 20) -> str:
     data = snapshot or build_global_snapshot()
     active_count = sum(1 for p in data.get("pools", []) if p.get("status") == "active")
@@ -3380,7 +3436,7 @@ def required_month_lp_snapshot_dates(month_key: str) -> List[str]:
 def calculate_monthly_lp_snapshot_values(month_key: Optional[str] = None) -> Dict[str, Any]:
     """Use the final monthly checkpoint for rewards; earlier snapshots are records only."""
     snapshots = get_month_lp_usd_snapshots(month_key)
-    eligible = [s for s in snapshots if s.get("snapshot_kind") != "daily_tracking"
+    eligible = [s for s in snapshots if s.get("snapshot_kind") not in {"daily_tracking", "christmas_final_tracking"}
                 and is_valid_global_usd_snapshot(s)]
     required = required_month_lp_snapshot_dates(month_key or current_month_key())
     found_dates = [str(s.get("date") or "") for s in eligible]
@@ -5404,11 +5460,13 @@ async def lp_leaderboard_command(update: Update, context: ContextTypes.DEFAULT_T
 
 async def lp_snapshots_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = [str(arg).lower() for arg in (context.args or [])]
-    if args not in ([], ["daily"]):
+    reports = {(): get_lp_snapshots_text, ("daily",): get_daily_lp_snapshots_text,
+               ("christmas",): get_christmas_lp_final_text}
+    report = reports.get(tuple(args))
+    if report is None:
         if update.message:
-            await update.message.reply_text("Usage: /lp_snapshots [daily]")
+            await update.message.reply_text("Usage: /lp_snapshots [daily|christmas]")
         return
-    report = get_daily_lp_snapshots_text if args else get_lp_snapshots_text
     await reply_markdown_chunks(update, await asyncio.to_thread(report))
 
 
@@ -5865,6 +5923,31 @@ def register_daily_lp_snapshots(queue) -> None:
     logger.info("DAILY_LP_SNAPSHOT_SCHEDULED | timezone=Europe/Berlin first=23:10 retry=23:45 pools=6")
 
 
+async def christmas_lp_final_job(_: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        result = await asyncio.to_thread(save_christmas_lp_final)
+        if result.get("ok") and not result.get("skipped"):
+            snapshot = result["snapshot"]
+            logger.info("CHRISTMAS_LP_FINAL_SAVED | scheduled=%s start=%s end=%s pools=6/6 holders=%s",
+                        snapshot["scheduled_for_utc"], snapshot["capture_started_at_utc"],
+                        snapshot["capture_completed_at_utc"], len(snapshot["holders"]))
+        elif not result.get("ok"):
+            logger.warning("CHRISTMAS_LP_FINAL_BLOCKED | reason=%s missing_pools=%s",
+                           result.get("reason"),
+                           ", ".join(result.get("missing_pools", [])) or "none identified")
+    except Exception:
+        logger.exception("CHRISTMAS_LP_FINAL_BLOCKED | unexpected capture error")
+
+
+def register_christmas_lp_final(queue) -> None:
+    if datetime.now(timezone.utc) >= LP_CHRISTMAS_CUTOFF:
+        return
+    queue.run_once(christmas_lp_final_job, when=LP_CHRISTMAS_CUTOFF,
+                   name="woody_lp_christmas_2026_final",
+                   job_kwargs={"max_instances": 1, "misfire_grace_time": LP_CHRISTMAS_START_GRACE})
+    logger.info("CHRISTMAS_LP_FINAL_SCHEDULED | cutoff=%s pools=6", LP_CHRISTMAS_CUTOFF.isoformat())
+
+
 def log_startup_settings() -> None:
     safe_settings = {
         "mvx_api": MVX_API,
@@ -6004,6 +6087,7 @@ def main() -> None:
         name="lp_month_end_snapshot_last_chance",
     )
     register_daily_lp_snapshots(app.job_queue)
+    register_christmas_lp_final(app.job_queue)
     if ENABLE_X_OFFICIAL_ALERTS:
         app.job_queue.run_repeating(x_official_posts_job, interval=X_POST_CHECK_INTERVAL, first=15)
 

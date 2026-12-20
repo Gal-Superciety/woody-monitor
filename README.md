@@ -223,6 +223,8 @@ Cele trei perechi OneDex împart același contract, dar sunt citite separat dup�
 ### Snapshot-uri automate
 În fiecare zi, la 23:10 Europe/Berlin (cu reîncercare la 23:45 dacă nu s-a salvat), botul salvează un singur snapshot complet 6/6 în istoricul separat `data/lp_daily_usd_snapshots.json` (maximum 120 de zile salvate). Nu trimite notificări Telegram la fiecare salvare, nu reconstruiește zile lipsă și nu calculează premii din istoricul zilnic.
 
+Observația finală de Crăciun 2026 este separată, la 25 decembrie 19:00 UTC (20:00 Germania). Status: `/lp_snapshots christmas`. Nu se înlocuiește cu snapshot-ul de la 23:10, nu schimbă regulile lunare și nu execută plăți.
+
 Pentru recompense, botul salvează separat checkpoint-uri în `data/lp_usd_snapshots.json` pe:
 - data de 1 a lunii;
 - data de 15 a lunii;
