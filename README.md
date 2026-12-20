@@ -216,12 +216,14 @@ Cele trei perechi OneDex împart același contract, dar sunt citite separat dup�
 - `/lp_holders` — afișează acoperirea celor șase pool-uri și soldurile eligibile separat, pe token LP.
 - `/lp_leaderboard` — afișează clasamentul live până la finalizarea campaniei, apoi clasamentul salvat la finalul lunii; poți cere și o lună anume, de exemplu `/lp_leaderboard 2026-11`.
 - `/traders 14d` — top 5 din perioada curentă; `previous` selectează perioada precedentă. Adminul poate adăuga `review` în privat pentru semnalarea a cel puțin trei perechi de swapuri opuse, cu volume comparabile, la cel mult 5 minute. Semnalarea nu schimbă clasamentul sau eligibilitatea.
-- `/lp_snapshots` — listează snapshot-urile salvate pentru luna curentă și programul automat de snapshot.
+- `/lp_snapshots` — listează checkpoint-urile de premiere; `/lp_snapshots daily` arată ultimele 14 snapshot-uri zilnice.
 - `/lp_rewards X` — calculează distribuția pentru un fond lunar de `X` EGLD folosind doar valoarea USD/USDT-echivalentă din snapshot-ul final al lunii. Snapshot-urile din 1 și 15 sunt păstrate pentru monitorizare. Nu trimite EGLD automat. Exemplu pentru o lună închisă: `/lp_rewards 5 2026-12`.
 - `/lp_export` — generează CSV cu valoarea de la finalul lunii pentru fiecare wallet, procentul din total și recompensa calculată în EGLD; de exemplu `/lp_export 2026-12 5`.
 
 ### Snapshot-uri automate
-Botul salvează snapshot-uri automat în `data/lp_usd_snapshots.json` pe:
+În fiecare zi, la 23:10 Europe/Berlin (cu reîncercare la 23:45 dacă nu s-a salvat), botul salvează un singur snapshot complet 6/6 în istoricul separat `data/lp_daily_usd_snapshots.json` (maximum 120 de zile salvate). Nu trimite notificări Telegram la fiecare salvare, nu reconstruiește zile lipsă și nu calculează premii din istoricul zilnic.
+
+Pentru recompense, botul salvează separat checkpoint-uri în `data/lp_usd_snapshots.json` pe:
 - data de 1 a lunii;
 - data de 15 a lunii;
 - ultima zi a lunii.

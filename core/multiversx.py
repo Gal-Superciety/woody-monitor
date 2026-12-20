@@ -95,6 +95,7 @@ WS_STOP_EVENT: Optional[asyncio.Event] = None
 WS_TASK: Optional[asyncio.Task] = None
 PUBLIC_HTTP_THREAD: Optional[threading.Thread] = None
 LP_REWARD_SNAPSHOT_LOCK = threading.Lock()
+LP_DAILY_SNAPSHOT_FILE = "data/lp_daily_usd_snapshots.json"
 API_OK_COUNT = 0
 API_FAIL_COUNT = 0
 LAST_API_ERROR = "N/A"
@@ -3047,6 +3048,77 @@ def _save_global_usd_snapshot(force: bool, snapshot_time: Optional[datetime]) ->
     return {"ok": True, "snapshot": data}
 
 
+def _load_daily_lp_snapshot_store() -> Dict[str, Any]:
+    """Fail closed on storage errors; do not overwrite unreadable LP history."""
+    try:
+        with open(data_path(LP_DAILY_SNAPSHOT_FILE), encoding="utf-8") as file:
+            store = json.load(file)
+    except FileNotFoundError:
+        return {"snapshots": []}
+    if (not isinstance(store, dict) or not isinstance(store.get("snapshots"), list)
+            or any(not isinstance(s, dict) or not isinstance(s.get("date"), str)
+                   for s in store["snapshots"])):
+        raise ValueError("invalid daily LP snapshot store")
+    return store
+
+
+def save_daily_lp_snapshot() -> Dict[str, Any]:
+    """Record an independent 6/6 checkpoint on the existing worker, at most once per Berlin day."""
+    # Also serialize against monthly snapshots so the two jobs don't compete
+    # for the same provider capacity. Neither job writes the other's file.
+    with LP_REWARD_SNAPSHOT_LOCK:
+        berlin = ZoneInfo("Europe/Berlin")
+        now = datetime.now(timezone.utc).astimezone(berlin)
+        if now.hour != 23:
+            return {"ok": True, "skipped": True, "reason": "outside the daily Berlin window"}
+        date = now.date().isoformat()
+        try:
+            store = _load_daily_lp_snapshot_store()
+        except (OSError, ValueError):
+            return {"ok": False, "date": date, "reason": "daily LP snapshot store unreadable"}
+        saved = [record for record in store["snapshots"] if record["date"] == date]
+        if saved:
+            valid = (len(saved) == 1 and saved[0].get("snapshot_kind") == "daily_tracking"
+                     and is_valid_global_usd_snapshot(saved[0])
+                     and reward_pool_coverage(saved[0].get("pools"), require_token_ids=True)
+                     == REWARD_LP_POOLS.keys())
+            return ({"ok": True, "skipped": True, "date": date} if valid else
+                    {"ok": False, "date": date, "reason": "existing daily snapshot needs review"})
+        result = build_global_usd_valuation()
+        matched = reward_pool_coverage(result.get("pools"), require_token_ids=True)
+        if matched != REWARD_LP_POOLS.keys() or not is_valid_global_usd_snapshot(result):
+            return {"ok": False, "date": date, "reason": "daily snapshot requires all six verified pools",
+                    "missing_pools": sorted(REWARD_LP_POOLS.keys() - matched)}
+        if datetime.now(timezone.utc).astimezone(berlin).date() != now.date():
+            return {"ok": False, "date": date, "reason": "daily LP collection crossed Berlin midnight"}
+        entry = {**result, "date": date, "snapshot_kind": "daily_tracking", "scheduled_checkpoint": False}
+        store["snapshots"] = sorted([*store["snapshots"], entry], key=lambda s: s["date"])[-120:]
+        if not write_json_file(LP_DAILY_SNAPSHOT_FILE, store):
+            return {"ok": False, "date": date, "reason": "persistent daily LP snapshot write failed"}
+        return {"ok": True, "snapshot": entry, "date": date}
+
+
+def get_daily_lp_snapshots_text() -> str:
+    lines = ["📸 *WOODY Daily LP Snapshots*",
+             "_23:10 Europe/Berlin · 23:45 retry · all six pools required._",
+             "_Tracking only. Monthly reward eligibility is unchanged._", ""]
+    try:
+        snapshots = _load_daily_lp_snapshot_store()["snapshots"]
+    except (OSError, ValueError):
+        return "\n".join(lines + ["Daily snapshot history unavailable."])
+    if not snapshots:
+        return "\n".join(lines + ["No complete daily snapshots saved yet."])
+    for snap in sorted(snapshots, key=lambda row: row["date"], reverse=True)[:14]:
+        pools = reward_pool_coverage(snap.get("pools"), require_token_ids=True)
+        label = f"{len(pools)}/{len(REWARD_LP_POOLS)} pools"
+        if len(pools) == len(REWARD_LP_POOLS) and is_valid_global_usd_snapshot(snap):
+            label += f" · {fmt_usd(snap.get('total_eligible_usd'))} · {len(snap.get('holders', []))} wallets"
+        else:
+            label += " · incomplete"
+        lines.append(f"• {snap['date']}: {label}")
+    return "\n".join(lines)
+
+
 def format_snapshot_report(snapshot: Optional[Dict[str, Any]] = None, limit: int = 20) -> str:
     data = snapshot or build_global_snapshot()
     active_count = sum(1 for p in data.get("pools", []) if p.get("status") == "active")
@@ -3308,7 +3380,8 @@ def required_month_lp_snapshot_dates(month_key: str) -> List[str]:
 def calculate_monthly_lp_snapshot_values(month_key: Optional[str] = None) -> Dict[str, Any]:
     """Use the final monthly checkpoint for rewards; earlier snapshots are records only."""
     snapshots = get_month_lp_usd_snapshots(month_key)
-    eligible = [s for s in snapshots if is_valid_global_usd_snapshot(s)]
+    eligible = [s for s in snapshots if s.get("snapshot_kind") != "daily_tracking"
+                and is_valid_global_usd_snapshot(s)]
     required = required_month_lp_snapshot_dates(month_key or current_month_key())
     found_dates = [str(s.get("date") or "") for s in eligible]
     # Every checkpoint from the campaign start must exist exactly once. Only
@@ -3608,7 +3681,8 @@ def get_lp_snapshots_text() -> str:
              f"Month: *{month_key}*",
              f"Reward checkpoints: days *{checkpoint_days}*",
              f"Campaign start: *{campaign_start}*",
-             "Month-end value recorded after *23:00 Europe/Berlin*.", ""]
+             "Month-end value recorded after *23:00 Europe/Berlin*.",
+             "Use /lp_snapshots daily for daily tracking.", ""]
     if not snapshots:
         return "\n".join(lines + ["No eligible global USD snapshots saved yet."])
     for snap in snapshots:
@@ -5329,7 +5403,13 @@ async def lp_leaderboard_command(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def lp_snapshots_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await reply_markdown_chunks(update, await asyncio.to_thread(get_lp_snapshots_text))
+    args = [str(arg).lower() for arg in (context.args or [])]
+    if args not in ([], ["daily"]):
+        if update.message:
+            await update.message.reply_text("Usage: /lp_snapshots [daily]")
+        return
+    report = get_daily_lp_snapshots_text if args else get_lp_snapshots_text
+    await reply_markdown_chunks(update, await asyncio.to_thread(report))
 
 
 async def lp_snapshot_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5761,6 +5841,30 @@ async def lp_snapshot_job(_: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         logger.warning("Failed to save LP snapshot: %s", e)
 
+async def daily_lp_snapshot_job(_: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        result = await asyncio.to_thread(save_daily_lp_snapshot)
+        if result.get("ok") and not result.get("skipped"):
+            snapshot = result["snapshot"]
+            logger.info("DAILY_LP_SNAPSHOT_SAVED | date=%s pools=%s/%s holders=%s",
+                        result["date"], len(reward_pool_coverage(snapshot["pools"])),
+                        len(REWARD_LP_POOLS), len(snapshot["holders"]))
+        elif not result.get("ok"):
+            logger.warning("DAILY_LP_SNAPSHOT_BLOCKED | date=%s reason=%s missing_pools=%s",
+                           result.get("date"), result.get("reason"),
+                           ", ".join(result.get("missing_pools", [])) or "none identified")
+    except Exception:
+        logger.exception("DAILY_LP_SNAPSHOT_ERROR")
+
+
+def register_daily_lp_snapshots(queue) -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    for minute, name in ((10, "woody_lp_daily_snapshot"), (45, "woody_lp_daily_snapshot_retry")):
+        queue.run_daily(daily_lp_snapshot_job, time=datetime_time(hour=23, minute=minute, tzinfo=berlin),
+                        name=name, job_kwargs={"coalesce": True, "max_instances": 1, "misfire_grace_time": 120})
+    logger.info("DAILY_LP_SNAPSHOT_SCHEDULED | timezone=Europe/Berlin first=23:10 retry=23:45 pools=6")
+
+
 def log_startup_settings() -> None:
     safe_settings = {
         "mvx_api": MVX_API,
@@ -5899,6 +6003,7 @@ def main() -> None:
         time=datetime_time(hour=23, minute=45, tzinfo=ZoneInfo("Europe/Berlin")),
         name="lp_month_end_snapshot_last_chance",
     )
+    register_daily_lp_snapshots(app.job_queue)
     if ENABLE_X_OFFICIAL_ALERTS:
         app.job_queue.run_repeating(x_official_posts_job, interval=X_POST_CHECK_INTERVAL, first=15)
 
